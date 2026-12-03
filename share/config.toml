@@ -9,6 +9,7 @@
 # remembered across resumes unless explicitly overridden with `omatube --mono` or `--stereo`.
 audio = "default"
 pause_existing = true     # pause other omatube instances when launching a new URL
+use_cookies = true        # pass browser cookies to yt-dlp for YouTube playback (avoids bot checks & enables Premium/age-gated streams)
 sync_youtube = true       # sync quit/EOF position back to your YouTube account
 browser = "chromium"      # browser cookie source for YouTube sync (chromium, brave, firefox, ...)
 keyring = "GNOMEKEYRING"  # Linux keyring for Chromium cookies (GNOMEKEYRING, KWALLET6, BASICTEXT)

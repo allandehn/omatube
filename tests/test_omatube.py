@@ -60,8 +60,32 @@ class TestOmatube(unittest.TestCase):
                 capture_output=True, text=True, env=env, check=True,
             )
             self.assertIn("--wayland-app-id=dk.allandehn.mpv-youtube", res.stdout)
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chromium+gnomekeyring", res.stdout)
             self.assertIn("--start=2053", res.stdout)
             self.assertIn("https://www.youtube.com/watch?v=UIcS6PxnDnQ", res.stdout)
+
+            vimeo = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://vimeo.com/123456"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("cookies-from-browser", vimeo.stdout)
+
+            cfg_file = pathlib.Path(tmp) / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text('[playback]\nuse_cookies = false\n', encoding="utf-8")
+            no_cookies = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("cookies-from-browser", no_cookies.stdout)
+
+            cfg_file.write_text('[playback]\nuse_cookies = true\nbrowser = "firefox"\nkeyring = ""\n', encoding="utf-8")
+            ff_cookies = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=firefox", ff_cookies.stdout)
+            cfg_file.unlink()
 
             bad = subprocess.run(
                 [str(OMATUBE_BIN), "--dry-run", "not a url"],

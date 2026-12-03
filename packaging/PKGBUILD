@@ -1,6 +1,6 @@
 # Maintainer: Allan Dehn <allandehn@proton.me>
 pkgname=omatube
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc='Scratchpad YouTube mpv player with clipboard launch, local resume, and YouTube progress sync'
 arch=('any')

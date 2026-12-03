@@ -21,7 +21,7 @@ makepkg -si
 Or install a prebuilt package archive:
 
 ```bash
-sudo pacman -U packaging/omatube-0.2.0-1-any.pkg.tar.zst
+sudo pacman -U packaging/omatube-0.2.1-1-any.pkg.tar.zst
 ```
 
 Then configure your user environment (idempotent; safe to re-run):
@@ -39,7 +39,7 @@ omatube setup
 
 ## Configuration (`~/.config/omatube/config.toml`)
 
-- `[playback]` settings (`audio`, `pause_existing`, `sync_youtube`, `browser`, `keyring`) take effect immediately on the next launch.
+- `[playback]` settings (`audio`, `pause_existing`, `use_cookies`, `sync_youtube`, `browser`, `keyring`) take effect immediately on the next launch.
 - `[window]` and `[bindings]` settings take effect after re-running `omatube setup`.
 
 To cleanly revert `omatube`'s user-config changes (while keeping your `config.toml`):

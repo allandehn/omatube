@@ -15,7 +15,7 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 APP_ID = "dk.allandehn.mpv-youtube"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -31,6 +31,7 @@ DEFAULT_CONFIG = {
     "playback": {
         "audio": "default",
         "pause_existing": True,
+        "use_cookies": True,
         "sync_youtube": True,
         "browser": "chromium",
         "keyring": "GNOMEKEYRING",
@@ -207,6 +208,25 @@ def window_is_running() -> bool:
         return any(client.get("class") == APP_ID for client in clients)
     except (OSError, ValueError):
         return False
+
+
+def is_youtube_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    for prefix in ("www.", "m.", "music."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+            break
+    return host in YOUTUBE_HOSTS
+
+
+def cookies_from_browser_spec(playback: dict) -> str | None:
+    if not playback.get("use_cookies", True):
+        return None
+    browser = str(playback.get("browser", "")).strip()
+    if not browser:
+        return None
+    keyring = str(playback.get("keyring", "")).strip().lower()
+    return f"{browser}+{keyring}" if keyring else browser
 
 
 def parse_timestamp(raw: str | None) -> float | None:
@@ -532,6 +552,10 @@ def main() -> int:
         f"--input-ipc-server={ipc_sock}",
         "--force-window=immediate",
     ]
+    if is_youtube_url(canonical_url):
+        cookie_spec = cookies_from_browser_spec(playback)
+        if cookie_spec:
+            mpv_cmd.append(f"--ytdl-raw-options-append=cookies-from-browser={cookie_spec}")
     audio_ch = resolve_audio_channels(cli_audio, str(playback.get("audio", "default")), canonical_url)
     if audio_ch:
         mpv_cmd.append(f"--audio-channels={audio_ch}")
