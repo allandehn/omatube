@@ -2,6 +2,8 @@
 
 A lightweight Arch package for Omarchy that turns `mpv` into a silent, chrome-less Scratchpad YouTube player with local resume and automatic YouTube account progress syncing.
 
+Not affiliated with YouTube, Google, or Omarchy.
+
 ## Features
 
 - **Clipboard launch (`Super + Shift + Y`):** Reads a URL from the Wayland clipboard, canonicalizes YouTube links (`youtu.be`, `watch?v=`, `shorts`, `live`, `embed`), extracts any share timestamp (`?t=34m13s` / `?t=2053` / `#t=...`), pauses any already-playing `omatube` instances, and launches a 16:9 (`1280×720`) floating `mpv` window silently on `special:scratchpad`.
@@ -11,23 +13,16 @@ A lightweight Arch package for Omarchy that turns `mpv` into a silent, chrome-le
 
 ## Installation (Fresh Omarchy System)
 
-Build and install the package with `makepkg`:
+Install the signed `[omatube]` pacman repository and configure your user environment (updates then arrive automatically with `omarchy update`):
 
 ```bash
-cd packaging
-makepkg -si
+curl -fsSL https://raw.githubusercontent.com/allandehn/omatube/main/install.sh | bash
 ```
 
-Or install a prebuilt package archive:
+Or run setup from a local checkout:
 
 ```bash
-sudo pacman -U packaging/omatube-0.2.1-1-any.pkg.tar.zst
-```
-
-Then configure your user environment (idempotent; safe to re-run):
-
-```bash
-omatube setup
+./bin/omatube setup
 ```
 
 `omatube setup` creates `~/.config/omatube/config.toml` (if missing), symlinks the Lua exit-hook into `~/.config/mpv/scripts/`, and adds marked `omatube` blocks to:
@@ -42,10 +37,18 @@ omatube setup
 - `[playback]` settings (`audio`, `pause_existing`, `use_cookies`, `sync_youtube`, `browser`, `keyring`) take effect immediately on the next launch.
 - `[window]` and `[bindings]` settings take effect after re-running `omatube setup`.
 
-To cleanly revert `omatube`'s user-config changes (while keeping your `config.toml`):
+## Uninstalling
+
+Revert `omatube`'s user-config changes (keeps `~/.config/omatube/config.toml`):
 
 ```bash
 omatube remove
+```
+
+If installed via pacman, remove the package (and optionally remove the `[omatube]` block from `/etc/pacman.conf`):
+
+```bash
+sudo pacman -Rns omatube
 ```
 
 ## Troubleshooting
@@ -55,3 +58,12 @@ omatube remove
   ```bash
   omatube-sync --dry-run UIcS6PxnDnQ 1800 2053
   ```
+
+## Releasing
+
+`main` is PR-protected: bump the version in `bin/omatube` and `packaging/PKGBUILD` via a PR first, merge it, pull `main`, then run:
+
+```bash
+scripts/release.sh --dry-run X.Y.Z
+env NOTES="Release summary." scripts/release.sh X.Y.Z
+```

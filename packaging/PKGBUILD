@@ -21,15 +21,17 @@ optdepends=(
   'hyprland: scratchpad workspace and keybinding integration'
 )
 install=omatube.install
-source=()
-sha256sums=()
+# Release: the GitHub tag tarball. scripts/release.sh --dry-run drops a tarball
+# of HEAD under the same name, so makepkg uses that instead.
+source=("$pkgname-$pkgver.tar.gz::https://github.com/allandehn/omatube/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
 
 check() {
-  /usr/bin/python3 "$startdir/../tests/test_omatube.py"
+  /usr/bin/python3 "$srcdir/$pkgname-$pkgver/tests/test_omatube.py"
 }
 
 package() {
-  cd "$startdir/.."
+  cd "$srcdir/$pkgname-$pkgver"
   install -Dm755 bin/omatube "$pkgdir/usr/bin/omatube"
   install -Dm755 bin/omatube-sync "$pkgdir/usr/bin/omatube-sync"
   install -Dm644 share/youtube-progress-sync.lua "$pkgdir/usr/share/omatube/youtube-progress-sync.lua"
