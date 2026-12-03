@@ -15,7 +15,7 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 APP_ID = "dk.allandehn.mpv-youtube"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -31,6 +31,7 @@ DEFAULT_CONFIG = {
     "playback": {
         "audio": "default",
         "pause_existing": True,
+        "notifications": True,
         "use_cookies": True,
         "sync_youtube": True,
         "browser": "chromium",
@@ -61,6 +62,10 @@ def config_path() -> pathlib.Path:
 
 def last_url_path() -> pathlib.Path:
     return home_dir() / ".local/state/mpv/last-youtube-url"
+
+
+def mpv_log_path() -> pathlib.Path:
+    return home_dir() / ".local/state/mpv/omatube.log"
 
 
 def ipc_dir() -> pathlib.Path:
@@ -104,16 +109,43 @@ def load_config() -> dict:
     return cfg
 
 
-def notify(summary: str, body: str, urgency: str = "normal") -> None:
+def notify(
+    summary: str,
+    body: str = "",
+    *,
+    urgency: str = "low",
+    transient: bool = False,
+    replace_id: str = "",
+    print_id: bool = False,
+    exec_args: list[str] | None = None,
+) -> str:
+    cmd = ["omarchy-notification-send", "--app-name", "omatube", "-u", urgency]
+    if transient:
+        cmd.append("--transient")
+    if replace_id:
+        cmd.extend(["-r", str(replace_id)])
+    if print_id:
+        cmd.append("-p")
+    cmd.append(summary)
+    if body:
+        cmd.append(body)
+    if exec_args:
+        cmd.append("--exec")
+        cmd.extend(exec_args)
     try:
-        subprocess.run(
-            ["omarchy-notification-send", "-u", urgency, summary, body],
-            stdout=subprocess.DEVNULL,
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE if print_id else subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            text=True,
             check=False,
         )
+        if print_id and res.returncode == 0:
+            nid = res.stdout.strip()
+            return nid if nid.isdigit() else ""
     except OSError:
         pass
+    return ""
 
 
 def read_clipboard() -> str:
@@ -510,14 +542,14 @@ def main() -> int:
 
     if resume_last:
         if not dry_run and window_is_running():
-            notify("mpv YouTube", "Already open on Scratchpad (Super+S)", urgency="low")
+            notify("mpv YouTube", "Already open on Scratchpad (Super+S)", urgency="low", transient=True)
             return 0
         raw = read_last_youtube_url()
         if not raw or not (raw.startswith("http://") or raw.startswith("https://")):
             if dry_run:
                 print("IGNORED: No last played YouTube video found")
             else:
-                notify("mpv YouTube", "No last played YouTube video found")
+                notify("mpv YouTube", "No last played YouTube video found", urgency="low", transient=True)
             return 0
         canonical_url, _ = normalize_youtube_url(raw)
         start_sec = None
@@ -531,7 +563,7 @@ def main() -> int:
             if dry_run:
                 print("IGNORED: Clipboard does not contain a URL")
             else:
-                notify("mpv clipboard", "Clipboard does not contain a URL")
+                notify("mpv clipboard", "Clipboard does not contain a URL", urgency="low", transient=True)
             return 0
 
         canonical_url, start_sec = normalize_youtube_url(url)
@@ -542,8 +574,20 @@ def main() -> int:
                 save_last_youtube_url(canonical_url)
 
     sock_dir = ipc_dir()
+    log_file = mpv_log_path()
+    notify_id = ""
+    notifications_enabled = bool(playback.get("notifications", True))
     if not dry_run:
         sock_dir.mkdir(parents=True, exist_ok=True)
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        if notifications_enabled:
+            notify_id = notify(
+                "Omatube",
+                "Resuming last video…" if resume_last else "Loading video…",
+                urgency="low",
+                transient=True,
+                print_id=True,
+            )
     ipc_sock = sock_dir / f"mpv-{os.getpid()}.sock"
 
     mpv_cmd = [
@@ -551,7 +595,14 @@ def main() -> int:
         f"--wayland-app-id={APP_ID}",
         f"--input-ipc-server={ipc_sock}",
         "--force-window=immediate",
+        f"--log-file={log_file}",
+        "--script-opts-append=omatube-active=yes",
+        f"--script-opts-append=omatube-log_file={log_file}",
+        f"--script-opts-append=omatube-notifications={'yes' if notifications_enabled else 'no'}",
+        f"--script-opts-append=omatube-workspace={cfg['window'].get('workspace', 'special:scratchpad')}",
     ]
+    if notify_id:
+        mpv_cmd.append(f"--script-opts-append=omatube-notify_id={notify_id}")
     if is_youtube_url(canonical_url):
         cookie_spec = cookies_from_browser_spec(playback)
         if cookie_spec:
