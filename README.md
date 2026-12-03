@@ -9,6 +9,7 @@ Not affiliated with YouTube, Google, or Omarchy.
 - **Clipboard launch (`Super + Shift + Y`):** Reads a URL from the Wayland clipboard, canonicalizes YouTube links (`youtu.be`, `watch?v=`, `shorts`, `live`, `embed`), extracts any share timestamp (`?t=34m13s` / `?t=2053` / `#t=...`), pauses any already-playing `omatube` instances, and launches a 16:9 (`1280×720`) floating `mpv` window silently on `special:scratchpad`.
 - **Resume last video (`Super + Ctrl + Shift + Y`):** Reopens the last played YouTube video from its saved `mpv` position without reading the clipboard (or notifies if an instance is already open on the Scratchpad).
 - **Per-video mono/stereo toggle (`Ctrl + m`):** Toggles mono/stereo inside `mpv` and remembers your choice per video across resumes. Use `omatube --mono` or `omatube --stereo` for a one-off CLI override.
+- **Notifications:** Shows a transient `Loading video…` toast on keypress that updates in place to `Now playing` (clickable to toggle the Scratchpad), and persistent clickable error toasts pointing to `~/.local/state/mpv/omatube.log` or `~/.local/state/mpv/yt-sync.log`.
 - **Local + YouTube progress sync:** Saves local `watch_later` state on quit and syncs the watched position back to your active Chromium YouTube account in the background using `yt-dlp`'s `GNOMEKEYRING` cookie decryption.
 
 ## Installation (Fresh Omarchy System)
@@ -34,7 +35,7 @@ Or run setup from a local checkout:
 
 ## Configuration (`~/.config/omatube/config.toml`)
 
-- `[playback]` settings (`audio`, `pause_existing`, `use_cookies`, `sync_youtube`, `browser`, `keyring`) take effect immediately on the next launch.
+- `[playback]` settings (`audio`, `pause_existing`, `notifications`, `use_cookies`, `sync_youtube`, `browser`, `keyring`) take effect immediately on the next launch.
 - `[window]` and `[bindings]` settings take effect after re-running `omatube setup`.
 
 ## Uninstalling
@@ -53,7 +54,7 @@ sudo pacman -Rns omatube
 
 ## Troubleshooting
 
-- Sync logs (without cookies or auth tokens) are written to `~/.local/state/mpv/yt-sync.log`.
+- Playback logs are written to `~/.local/state/mpv/omatube.log`, and YouTube sync logs (without cookies or auth tokens) are written to `~/.local/state/mpv/yt-sync.log`.
 - Verify cookie decryption and player tracking extraction without modifying watch history:
   ```bash
   omatube-sync --dry-run UIcS6PxnDnQ 1800 2053

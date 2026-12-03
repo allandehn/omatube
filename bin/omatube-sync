@@ -6,6 +6,7 @@ import math
 import pathlib
 import random
 import re
+import subprocess
 import sys
 import tomllib
 import urllib.parse
@@ -55,6 +56,38 @@ def write_log(message: str) -> None:
         ts = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
         with path.open("a", encoding="utf-8") as f:
             f.write(f"{ts} {message}\n")
+    except OSError:
+        pass
+
+
+def short_path(path: pathlib.Path) -> str:
+    home = str(pathlib.Path.home())
+    raw = str(path)
+    if home and raw.startswith(home + "/"):
+        return "~/" + raw[len(home) + 1:]
+    return raw
+
+
+def notify_error(headline: str, detail: str) -> None:
+    lp = log_path()
+    try:
+        subprocess.run(
+            [
+                "omarchy-notification-send",
+                "--app-name",
+                "omatube",
+                "-u",
+                "critical",
+                headline,
+                f"{detail}. Check log: {short_path(lp)}",
+                "--exec",
+                "omarchy-launch-editor",
+                str(lp),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
     except OSError:
         pass
 
@@ -136,6 +169,8 @@ def main() -> int:
                 write_log(f"WARN video={video_id} no authenticated {browser} YouTube cookies")
                 if dry_run:
                     print(f"video_id={video_id} has_auth=False")
+                else:
+                    notify_error("Omatube sync failed", f"No authenticated {browser} YouTube cookies")
                 return 1
 
             pb_url = traverse_obj(pr, ("playbackTracking", "videostatsPlaybackUrl", "baseUrl"))
@@ -168,6 +203,8 @@ def main() -> int:
 
             if not pb_url or not wt_url:
                 write_log(f"WARN video={video_id} missing playbackTracking URLs")
+                if not dry_run:
+                    notify_error("Omatube sync failed", "Missing YouTube playback tracking URLs")
                 return 1
 
             pb_target = build_tracking_url(pb_url, cpn, end_sec)
@@ -179,6 +216,8 @@ def main() -> int:
             return 0
     except Exception as exc:
         write_log(f"ERROR video={video_id} {type(exc).__name__}: {exc}")
+        if not dry_run:
+            notify_error("Omatube sync failed", type(exc).__name__)
         return 1
 
 

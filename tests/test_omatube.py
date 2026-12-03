@@ -28,6 +28,45 @@ def load_omatube_module():
     return mod
 
 
+def load_sync_module():
+    loader = importlib.machinery.SourceFileLoader("omatube_sync_mod", str(OMATUBE_SYNC_BIN))
+    spec = importlib.util.spec_from_loader("omatube_sync_mod", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def make_notify_stub(tmp_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
+    """Create a stub omarchy-notification-send recording JSON argv lines."""
+    bin_dir = tmp_dir / "stub-bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    record_file = tmp_dir / "notify-calls.jsonl"
+    stub = bin_dir / "omarchy-notification-send"
+    stub.write_text(
+        "#!/usr/bin/python3\n"
+        "import json, pathlib, sys\n"
+        f"p = pathlib.Path({str(record_file)!r})\n"
+        "with p.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if '-p' in sys.argv[1:]:\n"
+        "    print('42')\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return bin_dir, record_file
+
+
+def read_notify_calls(record_file: pathlib.Path, wait_for: int = 0) -> list[list[str]]:
+    if wait_for > 0:
+        for _ in range(30):
+            if record_file.exists() and len(record_file.read_text(encoding="utf-8").splitlines()) >= wait_for:
+                break
+            time.sleep(0.1)
+    if not record_file.exists():
+        return []
+    return [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
 class TestOmatube(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -317,6 +356,159 @@ class TestOmatube(unittest.TestCase):
                     proc.kill()
                     _, stderr_out = proc.communicate()
                 self.assertNotIn("youtube-progress-sync", stderr_out)
+
+    def test_notification_flags_in_dry_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+
+            res = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(f"--log-file={tmp}/.local/state/mpv/omatube.log", res.stdout)
+            self.assertIn("--script-opts-append=omatube-active=yes", res.stdout)
+            self.assertIn("--script-opts-append=omatube-notifications=yes", res.stdout)
+
+            cfg_file = pathlib.Path(tmp) / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text("[playback]\nnotifications = false\n", encoding="utf-8")
+            res_off = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--script-opts-append=omatube-notifications=no", res_off.stdout)
+
+    def test_notify_helper_args_and_print_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir, record_file = make_notify_stub(pathlib.Path(tmp))
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            try:
+                nid = self.mod.notify(
+                    "Omatube",
+                    "Loading video…",
+                    urgency="low",
+                    transient=True,
+                    print_id=True,
+                )
+            finally:
+                os.environ["PATH"] = old_path
+
+            self.assertEqual(nid, "42")
+            calls = read_notify_calls(record_file)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(
+                calls[0],
+                ["--app-name", "omatube", "-u", "low", "--transient", "-p", "Omatube", "Loading video…"],
+            )
+
+    def test_sync_error_notification(self):
+        sync_mod = load_sync_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir, record_file = make_notify_stub(tmp_path)
+            old_home = os.environ.get("HOME")
+            old_path = os.environ.get("PATH", "")
+            os.environ["HOME"] = tmp
+            os.environ["PATH"] = f"{bin_dir}:{old_path}"
+            try:
+                sync_mod.notify_error("Omatube sync failed", "Test failure")
+            finally:
+                os.environ["PATH"] = old_path
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
+            calls = read_notify_calls(record_file)
+            self.assertEqual(len(calls), 1)
+            expected_log = f"{tmp}/.local/state/mpv/yt-sync.log"
+            self.assertEqual(
+                calls[0],
+                [
+                    "--app-name", "omatube", "-u", "critical",
+                    "Omatube sync failed",
+                    "Test failure. Check log: ~/.local/state/mpv/yt-sync.log",
+                    "--exec", "omarchy-launch-editor", expected_log,
+                ],
+            )
+
+    def test_lua_notifications_playing_error_and_non_omatube(self):
+        if not shutil.which("mpv"):
+            self.skipTest("mpv not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir, record_file = make_notify_stub(tmp_path)
+            quit_lua = tmp_path / "quit_on_load.lua"
+            quit_lua.write_text('mp.register_event("file-loaded", function() mp.command("quit") end)\n', encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            # 1. file-loaded -> "Now playing" toast replacing id 42
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--script={LUA_SCRIPT}", f"--script={quit_lua}",
+                    "--script-opts-append=omatube-active=yes",
+                    "--script-opts-append=omatube-notify_id=42",
+                    "--script-opts-append=omatube-notifications=yes",
+                    "--script-opts-append=omatube-workspace=special:scratchpad",
+                    "av://lavfi:color=c=black:s=16x16:d=5",
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            calls = read_notify_calls(record_file, wait_for=1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--transient", calls[0])
+            self.assertIn("-r", calls[0])
+            self.assertIn("42", calls[0])
+            self.assertIn("Now playing", calls[0])
+            self.assertIn("--exec", calls[0])
+            self.assertEqual(calls[0][-4:], ["hyprctl", "dispatch", "togglespecialworkspace", "scratchpad"])
+
+            # 2. end-file error -> persistent critical toast with log path & editor exec (even with notifications=no)
+            record_file.unlink()
+            log_file = tmp_path / ".local/state/mpv/omatube.log"
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--script={LUA_SCRIPT}",
+                    f"--log-file={log_file}",
+                    "--script-opts-append=omatube-active=yes",
+                    "--script-opts-append=omatube-notify_id=42",
+                    f"--script-opts-append=omatube-log_file={log_file}",
+                    "--script-opts-append=omatube-notifications=no",
+                    str(tmp_path / "missing.mp4"),
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            calls = read_notify_calls(record_file, wait_for=1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("critical", calls[0])
+            self.assertNotIn("--transient", calls[0])
+            self.assertIn("Omatube playback failed", calls[0])
+            self.assertTrue(any("Check log: ~/.local/state/mpv/omatube.log" in arg for arg in calls[0]))
+            self.assertEqual(calls[0][-3:], ["--exec", "omarchy-launch-editor", str(log_file)])
+            self.assertTrue(log_file.exists() and log_file.stat().st_size > 0)
+
+            # 3. Non-omatube mpv -> zero notifications
+            record_file.unlink()
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--script={LUA_SCRIPT}",
+                    str(tmp_path / "missing.mp4"),
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            time.sleep(0.3)
+            self.assertEqual(read_notify_calls(record_file), [])
 
 
 if __name__ == "__main__":
