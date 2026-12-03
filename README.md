@@ -6,7 +6,7 @@ Not affiliated with YouTube, Google, or Omarchy.
 
 ## Features
 
-- **Clipboard launch (`Super + Shift + Y`):** Reads a URL from the Wayland clipboard, canonicalizes YouTube links (`youtu.be`, `watch?v=`, `shorts`, `live`, `embed`), extracts any share timestamp (`?t=34m13s` / `?t=2053` / `#t=...`), pauses any already-playing `omatube` instances, and launches a 16:9 (`1280×720`) floating `mpv` window silently on `special:scratchpad`.
+- **Clipboard launch (`Super + Shift + Y`):** Reads a URL from the Wayland clipboard, canonicalizes YouTube links (`youtu.be`, `watch?v=`, `shorts`, `live`, `embed`), extracts any share timestamp (`?t=34m13s` / `?t=2053` / `#t=...`), pauses any already-playing `omatube` instances, and launches a 16:9 (`1280×720`) floating `mpv` window silently on `special:scratchpad` (cascading each additional open window diagonally so stacked players stay easy to spot).
 - **Resume last video (`Super + Ctrl + Shift + Y`):** Reopens the last played YouTube video from its saved `mpv` position without reading the clipboard (or notifies if an instance is already open on the Scratchpad).
 - **Per-video mono/stereo toggle (`Ctrl + m`):** Toggles mono/stereo inside `mpv` and remembers your choice per video across resumes. Use `omatube --mono` or `omatube --stereo` for a one-off CLI override.
 - **Notifications:** Uses a theme-adaptive `omatube-symbolic` icon and shows a transient `Loading video…` toast on keypress that updates in place to `Now playing · 1h 31m` (fresh) or `Now playing` / `Resuming · 12m 48s (1h 18m left)` with an on-the-fly progress hero icon when starting mid-video (clickable to toggle the Scratchpad), plus persistent clickable error toasts pointing to `~/.local/state/mpv/omatube.log` or `~/.local/state/mpv/yt-sync.log`.

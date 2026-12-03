@@ -22,6 +22,7 @@ float = true
 width = 1280
 height = 720
 keep_aspect_ratio = true
+cascade_step = 32   # diagonal pixel offset per stacked floating window (0 to disable)
 
 [bindings]
 launch = "SUPER + SHIFT + Y"

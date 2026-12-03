@@ -655,6 +655,105 @@ class TestOmatube(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertTrue(img_path2.exists())
 
+    def test_hyprland_cascade_rule_and_lua_behavior(self):
+        # 1. cascade_step = 0 disables cascading and falls back to simple center = true
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = pathlib.Path(tmp) / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text("[window]\ncascade_step = 0\n", encoding="utf-8")
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = tmp
+            try:
+                cfg = self.mod.load_config()
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+            self.assertEqual(cfg["window"]["cascade_step"], 0)
+            plain = self.mod.build_hyprland_rule(cfg["window"])
+            self.assertIn("center = true,", plain)
+            self.assertNotIn("hl.on(", plain)
+
+        # 2. Tiled window rule omits cascade logic
+        tiled = self.mod.build_hyprland_rule({"float": False, "workspace": "2", "silent": False, "cascade_step": 32})
+        self.assertIn("tile = true,", tiled)
+        self.assertNotIn("hl.on(", tiled)
+
+        # 3. Execute generated cascading Lua rule in real lua interpreter against mock hl/o
+        lua_bin = shutil.which("lua") or shutil.which("luajit")
+        if not lua_bin:
+            self.skipTest("lua not installed")
+
+        rule_lua = self.mod.build_hyprland_rule({
+            "workspace": "special:scratchpad",
+            "silent": True,
+            "float": True,
+            "width": 1280,
+            "height": 720,
+            "keep_aspect_ratio": True,
+            "cascade_step": 32,
+        })
+
+        harness = (
+            "local handlers = {}\n"
+            "local moves = {}\n"
+            "local o_calls = 0\n"
+            "local initial_windows = {}\n"
+            "o = {\n"
+            "  window = function(cls, r)\n"
+            "    o_calls = o_calls + 1\n"
+            "    table.insert(moves, r.move)\n"
+            "  end\n"
+            "}\n"
+            "hl = {\n"
+            "  get_windows = function() return initial_windows end,\n"
+            "  on = function(ev, fn) handlers[ev] = fn end,\n"
+            "  window_rule = function(r) table.insert(moves, r.move) end,\n"
+            "}\n"
+            + rule_lua
+            + "\n"
+            '-- Open 3 omatube windows + 1 unrelated window\n'
+            'handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x1" })\n'
+            'handlers["window.open"]({ class = "Alacritty", address = "0x99" })\n'
+            'handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x2" })\n'
+            'handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x3" })\n'
+            '-- Close middle window (slot 1 -> next free slot should become 1)\n'
+            'handlers["window.destroy"]({ address = "0x2" })\n'
+            '-- Re-open fills slot 1 -> next free slot becomes 3\n'
+            'handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x4" })\n'
+            '-- Close all remaining -> resets to slot 0\n'
+            'handlers["window.destroy"]({ address = "0x1" })\n'
+            'handlers["window.destroy"]({ address = "0x3" })\n'
+            'handlers["window.destroy"]({ address = "0x4" })\n'
+            'print("O_CALLS=" .. o_calls)\n'
+            'for i, m in ipairs(moves) do print(i .. ":" .. m) end\n'
+        )
+        res = subprocess.run([lua_bin, "-e", harness], capture_output=True, text=True, check=True)
+        lines = res.stdout.strip().splitlines()
+        self.assertEqual(lines[0], "O_CALLS=1")
+        expected_offsets = [0, 32, 64, 96, 32, 96, 0, 0, 0]
+        expected_lines = [
+            f"{i}:(monitor_w-1280)/2+({off}) (monitor_h-720)/2+({off})"
+            for i, off in enumerate(expected_offsets, start=1)
+        ]
+        self.assertEqual(lines[1:], expected_lines)
+
+        # 4. Reload with 2 existing omatube windows starts at slot 2 (+64)
+        reload_harness = (
+            "local last_move = nil\n"
+            "o = { window = function(_, r) last_move = r.move end }\n"
+            "hl = {\n"
+            '  get_windows = function() return { { class = "dk.allandehn.mpv-youtube", address = "0xa" }, { class = "dk.allandehn.mpv-youtube", address = "0xb" } } end,\n'
+            "  on = function() end,\n"
+            "  window_rule = function(r) last_move = r.move end,\n"
+            "}\n"
+            + rule_lua
+            + "\nprint(last_move)\n"
+        )
+        res_reload = subprocess.run([lua_bin, "-e", reload_harness], capture_output=True, text=True, check=True)
+        self.assertEqual(res_reload.stdout.strip(), "(monitor_w-1280)/2+(64) (monitor_h-720)/2+(64)")
+
 
 if __name__ == "__main__":
     unittest.main()
