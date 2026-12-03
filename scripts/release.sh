@@ -40,7 +40,7 @@ t() {
 # Interactive variant for git commands that may prompt for an SSH passphrase.
 t_tty() {
   local secs=$(( $1 * SCALE )) rc=0; shift
-  timeout -k 10 "$secs" "$@" || rc=$?
+  timeout --foreground -k 10 "$secs" "$@" || rc=$?
   if (( rc == 124 || rc == 137 )); then
     die "TIMED OUT after ${secs}s: $*"
   fi
@@ -77,6 +77,7 @@ if (( ! DRY )); then
   t 300 gpg -u "$KEY" --clearsign >/dev/null 2>&1 \
     || die "test signature with $KEY failed (passphrase dialog cancelled or wrong passphrase?)"
   TIMEOUT_HINT=
+  echo "Checking origin/main and remote tags (SSH passphrase prompt may appear)..."
   t_tty 120 git fetch -q origin main
   [[ $(git rev-parse HEAD) == $(git rev-parse origin/main) ]] \
     || die "HEAD does not match origin/main (merge via PR and pull main first)"
