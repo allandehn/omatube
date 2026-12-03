@@ -1,0 +1,26 @@
+# omatube configuration
+#
+# [playback] settings take effect immediately on the next launch.
+# [window] and [bindings] settings take effect after running: omatube setup
+
+[playback]
+# Audio default for omatube launches: "default" (use mpv.conf), "mono", or "stereo".
+# Press Ctrl+m inside mpv to toggle mono/stereo per video; that per-video choice is
+# remembered across resumes unless explicitly overridden with `omatube --mono` or `--stereo`.
+audio = "default"
+pause_existing = true     # pause other omatube instances when launching a new URL
+sync_youtube = true       # sync quit/EOF position back to your YouTube account
+browser = "chromium"      # browser cookie source for YouTube sync (chromium, brave, firefox, ...)
+keyring = "GNOMEKEYRING"  # Linux keyring for Chromium cookies (GNOMEKEYRING, KWALLET6, BASICTEXT)
+
+[window]
+workspace = "special:scratchpad"  # target workspace ("special:scratchpad", "current", "2", ...)
+silent = true                     # don't switch/reveal target workspace or steal focus
+float = true
+width = 1280
+height = 720
+keep_aspect_ratio = true
+
+[bindings]
+launch = "SUPER + SHIFT + Y"
+resume = "SUPER + CTRL + SHIFT + Y"

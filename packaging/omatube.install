@@ -1,0 +1,8 @@
+post_install() {
+  echo ":: Run 'omatube setup' as your normal user to configure mpv, yt-dlp, and Hyprland."
+  echo ":: Run 'omatube remove' to cleanly remove that user configuration."
+}
+
+post_upgrade() {
+  post_install
+}

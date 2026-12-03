@@ -1,0 +1,553 @@
+#!/usr/bin/python3
+"""omatube: Scratchpad YouTube mpv launcher, local resume, and environment setup."""
+
+import copy
+import hashlib
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.parse
+
+VERSION = "0.2.0"
+APP_ID = "dk.allandehn.mpv-youtube"
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+HMS_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$", re.IGNORECASE)
+YOUTUBE_HOSTS = {"youtu.be", "youtube.com", "youtube-nocookie.com"}
+
+AUDIO_CHANNEL_MAP = {
+    "mono": "mono",
+    "stereo": "auto-safe",
+}
+
+DEFAULT_CONFIG = {
+    "playback": {
+        "audio": "default",
+        "pause_existing": True,
+        "sync_youtube": True,
+        "browser": "chromium",
+        "keyring": "GNOMEKEYRING",
+    },
+    "window": {
+        "workspace": "special:scratchpad",
+        "silent": True,
+        "float": True,
+        "width": 1280,
+        "height": 720,
+        "keep_aspect_ratio": True,
+    },
+    "bindings": {
+        "launch": "SUPER + SHIFT + Y",
+        "resume": "SUPER + CTRL + SHIFT + Y",
+    },
+}
+
+
+def home_dir() -> pathlib.Path:
+    return pathlib.Path.home()
+
+
+def config_path() -> pathlib.Path:
+    return home_dir() / ".config/omatube/config.toml"
+
+
+def last_url_path() -> pathlib.Path:
+    return home_dir() / ".local/state/mpv/last-youtube-url"
+
+
+def ipc_dir() -> pathlib.Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return pathlib.Path(runtime) / "mpv-youtube"
+
+
+def share_file(name: str) -> pathlib.Path:
+    repo_path = pathlib.Path(__file__).resolve().parent.parent / "share" / name
+    if repo_path.exists():
+        return repo_path
+    return pathlib.Path("/usr/share/omatube") / name
+
+
+def load_config() -> dict:
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    path = config_path()
+    if not path.exists():
+        return cfg
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        sys.stderr.write(f"omatube: warning: invalid {path}: {exc}\n")
+        return cfg
+
+    for section, defaults in DEFAULT_CONFIG.items():
+        incoming = raw.get(section)
+        if not isinstance(incoming, dict):
+            continue
+        for key, default_val in defaults.items():
+            val = incoming.get(key)
+            if isinstance(default_val, bool):
+                if isinstance(val, bool):
+                    cfg[section][key] = val
+            elif isinstance(default_val, int):
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    cfg[section][key] = val
+            elif isinstance(default_val, str):
+                if isinstance(val, str):
+                    cfg[section][key] = val
+    return cfg
+
+
+def notify(summary: str, body: str, urgency: str = "normal") -> None:
+    try:
+        subprocess.run(
+            ["omarchy-notification-send", "-u", urgency, summary, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        pass
+
+
+def read_clipboard() -> str:
+    try:
+        res = subprocess.run(
+            ["wl-paste", "--no-newline"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.stdout if res.returncode == 0 else ""
+    except OSError:
+        return ""
+
+
+def save_last_youtube_url(canonical_url: str) -> None:
+    try:
+        path = last_url_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(canonical_url + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def read_last_youtube_url() -> str:
+    try:
+        return last_url_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def watch_later_has_audio_channels(canonical_url: str) -> bool:
+    digest = hashlib.md5(canonical_url.encode("utf-8")).hexdigest().upper()
+    wl_file = home_dir() / ".local/state/mpv/watch_later" / digest
+    if not wl_file.is_file():
+        return False
+    try:
+        for line in wl_file.read_text(encoding="utf-8").splitlines():
+            if line.strip().startswith("audio-channels="):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def resolve_audio_channels(cli_audio: str | None, config_audio: str, canonical_url: str) -> str | None:
+    if cli_audio in AUDIO_CHANNEL_MAP:
+        return AUDIO_CHANNEL_MAP[cli_audio]
+    norm_cfg = (config_audio or "default").strip().lower()
+    if norm_cfg in AUDIO_CHANNEL_MAP:
+        if watch_later_has_audio_channels(canonical_url):
+            return None
+        return AUDIO_CHANNEL_MAP[norm_cfg]
+    return None
+
+
+def pause_running_instances() -> int:
+    sock_dir = ipc_dir()
+    if not sock_dir.is_dir():
+        return 0
+    paused = 0
+    for sock_path in sock_dir.glob("*.sock"):
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.settimeout(0.2)
+                conn.connect(str(sock_path))
+                conn.sendall(b'{"command": ["set_property", "pause", true]}\n')
+                paused += 1
+        except (ConnectionRefusedError, FileNotFoundError):
+            try:
+                sock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        except OSError:
+            pass
+    return paused
+
+
+def window_is_running() -> bool:
+    import json
+
+    try:
+        res = subprocess.run(
+            ["hyprctl", "clients", "-j"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return False
+        clients = json.loads(res.stdout)
+        return any(client.get("class") == APP_ID for client in clients)
+    except (OSError, ValueError):
+        return False
+
+
+def parse_timestamp(raw: str | None) -> float | None:
+    """Parse YouTube t/start query values (e.g. '2053', '123.5', '34m13s', '1h2m3s')."""
+    if not raw:
+        return None
+    val = raw.strip()
+    if not val:
+        return None
+
+    m = HMS_RE.match(val)
+    if not m or not any(m.groups()):
+        return None
+
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2) or 0)
+    seconds = float(m.group(3) or 0.0)
+    total = hours * 3600 + minutes * 60 + seconds
+    return total if total >= 0 else None
+
+
+def normalize_youtube_url(url: str) -> tuple[str, float | None]:
+    """Return (canonical_url, start_seconds) for single YouTube videos, else (url, None)."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    for prefix in ("www.", "m.", "music."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+            break
+
+    if host not in YOUTUBE_HOSTS:
+        return url, None
+
+    segments = [s for s in parsed.path.split("/") if s]
+    video_id: str | None = None
+
+    if host == "youtu.be":
+        if segments and VIDEO_ID_RE.match(segments[0]):
+            video_id = segments[0]
+    else:
+        qs = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/watch" or (not segments and "v" in qs):
+            cand = (qs.get("v") or [None])[0]
+            if cand and VIDEO_ID_RE.match(cand):
+                video_id = cand
+        elif len(segments) >= 2 and segments[0] in ("shorts", "live", "embed", "v"):
+            if VIDEO_ID_RE.match(segments[1]):
+                video_id = segments[1]
+
+    if not video_id:
+        return url, None
+
+    qs = urllib.parse.parse_qs(parsed.query)
+    frag_qs = urllib.parse.parse_qs(parsed.fragment)
+    raw_ts = (
+        (qs.get("t") or [None])[0]
+        or (qs.get("start") or [None])[0]
+        or (frag_qs.get("t") or [None])[0]
+    )
+    start_sec = parse_timestamp(raw_ts)
+    return f"https://www.youtube.com/watch?v={video_id}", start_sec
+
+
+def omatube_command() -> str:
+    self_path = pathlib.Path(__file__).resolve()
+    if self_path == pathlib.Path("/usr/bin/omatube"):
+        return "omatube"
+    return str(self_path)
+
+
+def backup_file(path: pathlib.Path) -> None:
+    if path.exists():
+        bak = path.with_name(f"{path.name}.bak.{int(time.time())}")
+        shutil.copy2(path, bak)
+
+
+def upsert_block(path: pathlib.Path, begin: str, end: str, body: str, backup: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    block = f"{begin}\n{body.rstrip()}\n{end}\n"
+    pattern = re.compile(re.escape(begin) + r"\n.*?" + re.escape(end) + r"\n?", re.DOTALL)
+
+    if pattern.search(existing):
+        updated = pattern.sub(lambda _: block, existing, count=1)
+    else:
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        if existing and not existing.endswith("\n\n"):
+            existing += "\n"
+        updated = existing + block
+
+    if updated != existing:
+        if backup and path.exists():
+            backup_file(path)
+        path.write_text(updated, encoding="utf-8")
+
+
+def remove_block(path: pathlib.Path, begin: str, end: str, backup: bool = False) -> None:
+    if not path.exists():
+        return
+    existing = path.read_text(encoding="utf-8")
+    pattern = re.compile(r"\n*" + re.escape(begin) + r"\n.*?" + re.escape(end) + r"\n*", re.DOTALL)
+    if not pattern.search(existing):
+        return
+    updated = pattern.sub("\n", existing, count=1).strip("\n")
+    if updated:
+        updated += "\n"
+    if updated != existing:
+        if backup:
+            backup_file(path)
+        path.write_text(updated, encoding="utf-8")
+
+
+def maybe_reload_hyprland(no_reload: bool) -> None:
+    if no_reload:
+        return
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+        subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+
+def build_hyprland_rule(win: dict) -> str:
+    lines = [f'o.window("^{APP_ID.replace(".", r"\\.")}$", {{']
+    ws = str(win.get("workspace", "")).strip()
+    silent = bool(win.get("silent", True))
+    if ws and ws.lower() != "current":
+        ws_val = f"{ws} silent" if silent and not ws.endswith(" silent") else ws
+        lines.append(f'  workspace = "{ws_val}",')
+    if silent:
+        lines.append("  no_initial_focus = true,")
+    if bool(win.get("float", True)):
+        lines.append("  float = true,")
+        lines.append("  center = true,")
+        lines.append(f'  size = {{ {int(win.get("width", 1280))}, {int(win.get("height", 720))} }},')
+        if bool(win.get("keep_aspect_ratio", True)):
+            lines.append("  keep_aspect_ratio = true,")
+    else:
+        lines.append("  tile = true,")
+    lines.append("})")
+    return "\n".join(lines)
+
+
+def cmd_setup(no_reload: bool) -> int:
+    home = home_dir()
+
+    cfg_dst = config_path()
+    if not cfg_dst.exists():
+        cfg_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(share_file("config.toml"), cfg_dst)
+
+    cfg = load_config()
+
+    src_lua = share_file("youtube-progress-sync.lua")
+    dst_lua = home / ".config/mpv/scripts/youtube-progress-sync.lua"
+    dst_lua.parent.mkdir(parents=True, exist_ok=True)
+    if dst_lua.is_symlink():
+        if dst_lua.resolve() != src_lua.resolve():
+            dst_lua.unlink()
+            dst_lua.symlink_to(src_lua)
+    elif dst_lua.exists():
+        backup_file(dst_lua)
+        dst_lua.unlink()
+        dst_lua.symlink_to(src_lua)
+    else:
+        dst_lua.symlink_to(src_lua)
+
+    upsert_block(
+        home / ".config/mpv/mpv.conf",
+        "# omatube: begin",
+        "# omatube: end",
+        "save-position-on-quit=yes\nhwdec=auto-safe\nwatch-later-options-append=audio-channels",
+    )
+    upsert_block(
+        home / ".config/mpv/input.conf",
+        "# omatube: begin",
+        "# omatube: end",
+        'Ctrl+m cycle-values audio-channels mono auto-safe; show-text "Audio channels: ${audio-channels}"',
+    )
+    upsert_block(
+        home / ".config/yt-dlp/config",
+        "# omatube: begin",
+        "# omatube: end",
+        "--js-runtimes node",
+    )
+    upsert_block(
+        home / ".config/hypr/hyprland.lua",
+        "-- omatube: begin",
+        "-- omatube: end",
+        build_hyprland_rule(cfg["window"]),
+        backup=True,
+    )
+
+    cmd = omatube_command()
+    bind_lines = []
+    launch_bind = str(cfg["bindings"].get("launch", "")).strip()
+    resume_bind = str(cfg["bindings"].get("resume", "")).strip()
+    if launch_bind:
+        bind_lines.append(f'o.rebind("{launch_bind}", "Play clipboard URL in mpv", "{cmd}")')
+    if resume_bind:
+        bind_lines.append(f'o.rebind("{resume_bind}", "Resume last YouTube video in mpv", "{cmd} --resume-last")')
+
+    bindings_path = home / ".config/hypr/bindings.lua"
+    if bind_lines:
+        upsert_block(
+            bindings_path,
+            "-- omatube: begin",
+            "-- omatube: end",
+            "\n".join(bind_lines),
+            backup=True,
+        )
+    else:
+        remove_block(bindings_path, "-- omatube: begin", "-- omatube: end", backup=True)
+
+    maybe_reload_hyprland(no_reload)
+    print("omatube setup complete.")
+    return 0
+
+
+def cmd_remove(no_reload: bool) -> int:
+    home = home_dir()
+    dst_lua = home / ".config/mpv/scripts/youtube-progress-sync.lua"
+    if dst_lua.is_symlink() and dst_lua.resolve().name == "youtube-progress-sync.lua":
+        dst_lua.unlink()
+
+    remove_block(home / ".config/mpv/mpv.conf", "# omatube: begin", "# omatube: end")
+    remove_block(home / ".config/mpv/input.conf", "# omatube: begin", "# omatube: end")
+    remove_block(home / ".config/yt-dlp/config", "# omatube: begin", "# omatube: end")
+    remove_block(home / ".config/hypr/hyprland.lua", "-- omatube: begin", "-- omatube: end", backup=True)
+    remove_block(home / ".config/hypr/bindings.lua", "-- omatube: begin", "-- omatube: end", backup=True)
+    maybe_reload_hyprland(no_reload)
+    print("omatube configuration removed.")
+    return 0
+
+
+def print_help() -> None:
+    print(
+        f"omatube {VERSION} - Scratchpad YouTube mpv launcher\n\n"
+        "Usage:\n"
+        "  omatube [--mono|--stereo] [--dry-run] [URL]        Play clipboard URL in mpv\n"
+        "  omatube --resume-last [--mono|--stereo] [--dry-run] Resume the last played YouTube video\n"
+        "  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n"
+        "  omatube remove [--no-reload]                       Remove omatube user configuration\n"
+        "  omatube --version                                  Show version\n"
+        "  omatube --help                                     Show this help\n\n"
+        "Config:\n"
+        "  ~/.config/omatube/config.toml                      Preferences (audio, window, bindings)\n"
+    )
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args and args[0] in ("--version", "-V"):
+        print(f"omatube {VERSION}")
+        return 0
+    if args and args[0] in ("--help", "-h"):
+        print_help()
+        return 0
+    if args and args[0] == "setup":
+        return cmd_setup(no_reload="--no-reload" in args[1:])
+    if args and args[0] == "remove":
+        return cmd_remove(no_reload="--no-reload" in args[1:])
+
+    dry_run = False
+    resume_last = False
+    cli_audio: str | None = None
+    positional: list[str] = []
+
+    for arg in args:
+        if arg == "--dry-run":
+            dry_run = True
+        elif arg == "--resume-last":
+            resume_last = True
+        elif arg == "--mono":
+            cli_audio = "mono"
+        elif arg == "--stereo":
+            cli_audio = "stereo"
+        else:
+            positional.append(arg)
+
+    cfg = load_config()
+    playback = cfg["playback"]
+
+    if resume_last:
+        if not dry_run and window_is_running():
+            notify("mpv YouTube", "Already open on Scratchpad (Super+S)", urgency="low")
+            return 0
+        raw = read_last_youtube_url()
+        if not raw or not (raw.startswith("http://") or raw.startswith("https://")):
+            if dry_run:
+                print("IGNORED: No last played YouTube video found")
+            else:
+                notify("mpv YouTube", "No last played YouTube video found")
+            return 0
+        canonical_url, _ = normalize_youtube_url(raw)
+        start_sec = None
+    else:
+        raw = positional[0] if positional else read_clipboard()
+        url = raw.strip()
+        if url.startswith("<") and url.endswith(">"):
+            url = url[1:-1].strip()
+
+        if not url or not (url.startswith("http://") or url.startswith("https://")) or any(c.isspace() for c in url):
+            if dry_run:
+                print("IGNORED: Clipboard does not contain a URL")
+            else:
+                notify("mpv clipboard", "Clipboard does not contain a URL")
+            return 0
+
+        canonical_url, start_sec = normalize_youtube_url(url)
+        if not dry_run:
+            if playback.get("pause_existing", True):
+                pause_running_instances()
+            if canonical_url.startswith("https://www.youtube.com/watch?v="):
+                save_last_youtube_url(canonical_url)
+
+    sock_dir = ipc_dir()
+    if not dry_run:
+        sock_dir.mkdir(parents=True, exist_ok=True)
+    ipc_sock = sock_dir / f"mpv-{os.getpid()}.sock"
+
+    mpv_cmd = [
+        "mpv",
+        f"--wayland-app-id={APP_ID}",
+        f"--input-ipc-server={ipc_sock}",
+        "--force-window=immediate",
+    ]
+    audio_ch = resolve_audio_channels(cli_audio, str(playback.get("audio", "default")), canonical_url)
+    if audio_ch:
+        mpv_cmd.append(f"--audio-channels={audio_ch}")
+    if start_sec is not None:
+        mpv_cmd.append(f"--start={start_sec:g}")
+    mpv_cmd.append(canonical_url)
+
+    if dry_run:
+        print(" ".join(shlex.quote(arg) for arg in mpv_cmd))
+        return 0
+
+    if shutil.which("uwsm-app"):
+        os.execvp("uwsm-app", ["uwsm-app", "--", *mpv_cmd])
+    os.execvp("mpv", mpv_cmd)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,186 @@
+#!/usr/bin/python3
+"""Sync an mpv YouTube watch position back to the active browser YouTube account."""
+
+from datetime import datetime, timezone
+import math
+import pathlib
+import random
+import re
+import sys
+import tomllib
+import urllib.parse
+
+sys.path.insert(0, "/usr/bin/yt-dlp")
+
+import yt_dlp
+from yt_dlp.utils import traverse_obj
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+CPN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+
+
+def log_path() -> pathlib.Path:
+    return pathlib.Path.home() / ".local/state/mpv/yt-sync.log"
+
+
+def load_sync_config() -> tuple[bool, str, str | None]:
+    cfg_path = pathlib.Path.home() / ".config/omatube/config.toml"
+    sync_youtube = True
+    browser = "chromium"
+    keyring: str | None = "GNOMEKEYRING"
+
+    if not cfg_path.exists():
+        return sync_youtube, browser, keyring
+    try:
+        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return sync_youtube, browser, keyring
+
+    playback = raw.get("playback")
+    if isinstance(playback, dict):
+        if isinstance(playback.get("sync_youtube"), bool):
+            sync_youtube = playback["sync_youtube"]
+        if isinstance(playback.get("browser"), str) and playback["browser"].strip():
+            browser = playback["browser"].strip()
+        if isinstance(playback.get("keyring"), str):
+            kr = playback["keyring"].strip()
+            keyring = kr if kr else None
+    return sync_youtube, browser, keyring
+
+
+def write_log(message: str) -> None:
+    try:
+        path = log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"{ts} {message}\n")
+    except OSError:
+        pass
+
+
+def build_tracking_url(base_url: str, cpn: str, end_sec: float, start_sec: float | None = None) -> str:
+    parsed = urllib.parse.urlparse(base_url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    end_str = f"{end_sec:.3f}"
+    qs.update({
+        "ver": ["2"],
+        "cpn": [cpn],
+        "cmt": [end_str],
+        "el": ["detailpage"],
+    })
+    if start_sec is not None:
+        qs.update({
+            "st": [f"{start_sec:.3f}"],
+            "et": [end_str],
+        })
+    return urllib.parse.urlunparse(parsed._replace(query=urllib.parse.urlencode(qs, True)))
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    dry_run = False
+    if args and args[0] == "--dry-run":
+        dry_run = True
+        args = args[1:]
+
+    if len(args) != 3:
+        sys.stderr.write("Usage: omatube-sync [--dry-run] <video_id> <start_sec> <end_sec>\n")
+        return 2
+
+    video_id, raw_start, raw_end = args
+    if not VIDEO_ID_RE.match(video_id):
+        write_log(f"ERROR video={video_id!r} invalid video_id")
+        return 2
+
+    try:
+        start_sec = float(raw_start)
+        end_sec = float(raw_end)
+    except ValueError:
+        write_log(f"ERROR video={video_id} invalid timestamps start={raw_start!r} end={raw_end!r}")
+        return 2
+
+    if not (math.isfinite(start_sec) and math.isfinite(end_sec)) or start_sec < 0 or end_sec < 0:
+        write_log(f"ERROR video={video_id} non-finite or negative timestamps")
+        return 2
+
+    sync_youtube, browser, keyring = load_sync_config()
+    if not sync_youtube:
+        if dry_run:
+            print("sync_youtube=False (disabled in config.toml)")
+        return 0
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "cookiesfrombrowser": (browser, None, keyring, None),
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ie = ydl.get_info_extractor("Youtube")
+            ie.initialize()
+
+            watch_url = f"https://www.youtube.com/watch?v={video_id}"
+            webpage = ie._download_initial_webpage(watch_url, "web", video_id)
+            pr = ie._search_json(
+                ie._YT_INITIAL_PLAYER_RESPONSE_RE,
+                webpage,
+                "initial player response",
+                video_id,
+                fatal=False,
+            )
+
+            has_auth = bool(getattr(ie, "_has_auth_cookies", False))
+            if not has_auth:
+                write_log(f"WARN video={video_id} no authenticated {browser} YouTube cookies")
+                if dry_run:
+                    print(f"video_id={video_id} has_auth=False")
+                return 1
+
+            pb_url = traverse_obj(pr, ("playbackTracking", "videostatsPlaybackUrl", "baseUrl"))
+            wt_url = traverse_obj(pr, ("playbackTracking", "videostatsWatchtimeUrl", "baseUrl"))
+            raw_len = traverse_obj(pr, ("videoDetails", "lengthSeconds"))
+
+            length = None
+            if raw_len is not None:
+                try:
+                    parsed_len = float(raw_len)
+                    if parsed_len > 1:
+                        length = parsed_len
+                        end_sec = min(end_sec, parsed_len - 1.0)
+                except (TypeError, ValueError):
+                    pass
+
+            start_sec = max(0.0, min(start_sec, end_sec))
+            if end_sec >= 1.0 and start_sec >= end_sec:
+                start_sec = max(0.0, end_sec - 1.0)
+
+            cpn = "".join(random.choice(CPN_ALPHABET) for _ in range(16))
+
+            if dry_run:
+                print(
+                    f"video_id={video_id} has_auth={has_auth} "
+                    f"has_pb={bool(pb_url)} has_wt={bool(wt_url)} "
+                    f"length={length} st={start_sec:.3f} et={end_sec:.3f} cmt={end_sec:.3f}"
+                )
+                return 0 if (pb_url and wt_url) else 1
+
+            if not pb_url or not wt_url:
+                write_log(f"WARN video={video_id} missing playbackTracking URLs")
+                return 1
+
+            pb_target = build_tracking_url(pb_url, cpn, end_sec)
+            wt_target = build_tracking_url(wt_url, cpn, end_sec, start_sec=start_sec)
+
+            ie._download_webpage(pb_target, video_id, "Marking playback", "Unable to mark playback", fatal=False)
+            ie._download_webpage(wt_target, video_id, "Updating watchtime", "Unable to update watchtime", fatal=False)
+            write_log(f"OK video={video_id} st={start_sec:.2f} et={end_sec:.2f}")
+            return 0
+    except Exception as exc:
+        write_log(f"ERROR video={video_id} {type(exc).__name__}: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
