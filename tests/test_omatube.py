@@ -18,6 +18,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 OMATUBE_BIN = REPO_ROOT / "bin" / "omatube"
 OMATUBE_SYNC_BIN = REPO_ROOT / "bin" / "omatube-sync"
 LUA_SCRIPT = REPO_ROOT / "share" / "youtube-progress-sync.lua"
+ICON_SVG = REPO_ROOT / "share" / "omatube-symbolic.svg"
 
 
 def load_omatube_module():
@@ -234,6 +235,10 @@ class TestOmatube(unittest.TestCase):
             self.assertTrue(lua_link.is_symlink())
             self.assertEqual(lua_link.resolve(), LUA_SCRIPT.resolve())
 
+            icon_link = home / ".local/share/icons/hicolor/scalable/apps/omatube-symbolic.svg"
+            self.assertTrue(icon_link.is_symlink())
+            self.assertEqual(icon_link.resolve(), ICON_SVG.resolve())
+
             first_mpv = mpv_conf.read_text(encoding="utf-8")
             first_input = input_conf.read_text(encoding="utf-8")
             first_hypr = hypr_conf.read_text(encoding="utf-8")
@@ -270,6 +275,7 @@ class TestOmatube(unittest.TestCase):
             # Remove strips blocks cleanly while preserving user lines and config.toml
             subprocess.run([str(OMATUBE_BIN), "remove", "--no-reload"], env=env, check=True, capture_output=True)
             self.assertFalse(lua_link.exists())
+            self.assertFalse(icon_link.exists())
             self.assertTrue(cfg_file.exists())
             self.assertEqual(mpv_conf.read_text(encoding="utf-8"), "volume=80\n")
             self.assertEqual(input_conf.read_text(encoding="utf-8"), "SPACE cycle pause\n")
@@ -370,6 +376,20 @@ class TestOmatube(unittest.TestCase):
             self.assertIn(f"--log-file={tmp}/.local/state/mpv/omatube.log", res.stdout)
             self.assertIn("--script-opts-append=omatube-active=yes", res.stdout)
             self.assertIn("--script-opts-append=omatube-notifications=yes", res.stdout)
+            self.assertIn(f"--script-opts-append=omatube-runtime_dir={tmp}/mpv-youtube", res.stdout)
+            self.assertNotIn("omatube-started_at=yes", res.stdout)
+
+            res_ts = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ?t=768"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--script-opts-append=omatube-started_at=yes", res_ts.stdout)
+
+            res_ts0 = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ?t=0"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("omatube-started_at=yes", res_ts0.stdout)
 
             cfg_file = pathlib.Path(tmp) / ".config/omatube/config.toml"
             cfg_file.parent.mkdir(parents=True, exist_ok=True)
@@ -401,7 +421,10 @@ class TestOmatube(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(
                 calls[0],
-                ["--app-name", "omatube", "-u", "low", "--transient", "-p", "Omatube", "Loading video…"],
+                [
+                    "--app-name", "omatube", "-i", "omatube-symbolic",
+                    "-u", "low", "--transient", "-p", "Omatube", "Loading video…",
+                ],
             )
 
     def test_sync_error_notification(self):
@@ -428,7 +451,7 @@ class TestOmatube(unittest.TestCase):
             self.assertEqual(
                 calls[0],
                 [
-                    "--app-name", "omatube", "-u", "critical",
+                    "--app-name", "omatube", "-i", "omatube-symbolic", "-u", "critical",
                     "Omatube sync failed",
                     "Test failure. Check log: ~/.local/state/mpv/yt-sync.log",
                     "--exec", "omarchy-launch-editor", expected_log,
@@ -443,7 +466,10 @@ class TestOmatube(unittest.TestCase):
             tmp_path = pathlib.Path(tmp)
             bin_dir, record_file = make_notify_stub(tmp_path)
             quit_lua = tmp_path / "quit_on_load.lua"
-            quit_lua.write_text('mp.register_event("file-loaded", function() mp.command("quit") end)\n', encoding="utf-8")
+            quit_lua.write_text(
+                'mp.register_event("playback-restart", function() mp.add_timeout(0.05, function() mp.command("quit") end) end)\n',
+                encoding="utf-8",
+            )
 
             env = os.environ.copy()
             env["HOME"] = tmp
@@ -464,10 +490,13 @@ class TestOmatube(unittest.TestCase):
             )
             calls = read_notify_calls(record_file, wait_for=1)
             self.assertEqual(len(calls), 1)
+            self.assertIn("-i", calls[0])
+            self.assertIn("omatube-symbolic", calls[0])
+            self.assertNotIn("--image", calls[0])
             self.assertIn("--transient", calls[0])
             self.assertIn("-r", calls[0])
             self.assertIn("42", calls[0])
-            self.assertIn("Now playing", calls[0])
+            self.assertTrue(any(arg == "Now playing" or arg.startswith("Now playing · ") for arg in calls[0]))
             self.assertIn("--exec", calls[0])
             self.assertEqual(calls[0][-4:], ["hyprctl", "dispatch", "togglespecialworkspace", "scratchpad"])
 
@@ -509,6 +538,122 @@ class TestOmatube(unittest.TestCase):
             )
             time.sleep(0.3)
             self.assertEqual(read_notify_calls(record_file), [])
+
+    def test_lua_progress_hero_started_at_and_resuming(self):
+        if not shutil.which("mpv") or not shutil.which("ffmpeg"):
+            self.skipTest("mpv or ffmpeg not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir, record_file = make_notify_stub(tmp_path)
+            runtime_dir = tmp_path / "mpv-youtube"
+            runtime_dir.mkdir(parents=True, exist_ok=True)
+            theme_dir = tmp_path / ".local/state/omarchy/current/theme"
+            theme_dir.mkdir(parents=True, exist_ok=True)
+            (theme_dir / "colors.toml").write_text('foreground = "#eee2cc"\naccent = "#77baf3"\n', encoding="utf-8")
+
+            vid = tmp_path / "sample.mkv"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:r=1:d=5464",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", str(vid),
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+            )
+
+            quit_lua = tmp_path / "quit_on_load.lua"
+            quit_lua.write_text(
+                'mp.register_event("playback-restart", function() mp.add_timeout(0.05, function() mp.command("quit") end) end)\n',
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            # 0. Fresh start (pos = 0, dur = 5464s -> "Now playing · 1h 31m", static symbolic icon)
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--script={LUA_SCRIPT}", f"--script={quit_lua}",
+                    "--script-opts-append=omatube-active=yes",
+                    "--script-opts-append=omatube-notifications=yes",
+                    f"--script-opts-append=omatube-runtime_dir={runtime_dir}",
+                    str(vid),
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            calls = read_notify_calls(record_file, wait_for=1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("-i", calls[0])
+            self.assertIn("omatube-symbolic", calls[0])
+            self.assertNotIn("--image", calls[0])
+            self.assertIn("Now playing · 1h 31m", calls[0])
+
+            # 1. Explicit timestamp (?t=12m48s -> --start=768, started_at=yes)
+            record_file.unlink()
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    "--start=768",
+                    f"--script={LUA_SCRIPT}", f"--script={quit_lua}",
+                    "--script-opts-append=omatube-active=yes",
+                    "--script-opts-append=omatube-notifications=yes",
+                    "--script-opts-append=omatube-started_at=yes",
+                    f"--script-opts-append=omatube-runtime_dir={runtime_dir}",
+                    str(vid),
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            calls = read_notify_calls(record_file, wait_for=1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Now playing · 12m 48s (1h 18m left)", calls[0])
+            self.assertIn("--image", calls[0])
+            img_path = pathlib.Path(calls[0][calls[0].index("--image") + 1])
+            self.assertTrue(img_path.is_file())
+            svg_text = img_path.read_text(encoding="utf-8")
+            self.assertIn("A26 26", svg_text)
+            self.assertIn('fill="#eee2cc"', svg_text)
+            self.assertIn('width="6.5"', svg_text)
+
+            # 2. Watch-later resume (no started_at, plus shell.toml [notifications] text override)
+            record_file.unlink()
+            (theme_dir / "shell.toml").write_text('[notifications]\ntext = "#c0caf5"\n', encoding="utf-8")
+            wl_dir = tmp_path / "watch_later"
+            wl_dir.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.md5(str(vid).encode("utf-8")).hexdigest().upper()
+            (wl_dir / digest).write_text("start=768.0\n", encoding="utf-8")
+
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--watch-later-directory={wl_dir}",
+                    "--resume-playback=yes",
+                    f"--script={LUA_SCRIPT}", f"--script={quit_lua}",
+                    "--script-opts-append=omatube-active=yes",
+                    "--script-opts-append=omatube-notifications=yes",
+                    f"--script-opts-append=omatube-runtime_dir={runtime_dir}",
+                    str(vid),
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            calls = read_notify_calls(record_file, wait_for=1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Resuming · 12m 48s (1h 18m left)", calls[0])
+            self.assertIn("--image", calls[0])
+            img_path2 = pathlib.Path(calls[0][calls[0].index("--image") + 1])
+            self.assertTrue(img_path2.is_file())
+            self.assertIn('fill="#c0caf5"', img_path2.read_text(encoding="utf-8"))
+
+            # 3. Stale hero icon cleanup keeps fresh files and removes expired ones
+            stale = runtime_dir / "hero-old.svg"
+            stale.write_text("<svg/>", encoding="utf-8")
+            old_ts = time.time() - 120
+            os.utime(stale, (old_ts, old_ts))
+            self.mod.cleanup_stale_hero_icons(runtime_dir, max_age_sec=60.0)
+            self.assertFalse(stale.exists())
+            self.assertTrue(img_path2.exists())
 
 
 if __name__ == "__main__":

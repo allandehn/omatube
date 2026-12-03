@@ -15,8 +15,9 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.2"
+VERSION = "0.2.3"
 APP_ID = "dk.allandehn.mpv-youtube"
+ICON_NAME = "omatube-symbolic"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 HMS_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$", re.IGNORECASE)
@@ -119,7 +120,7 @@ def notify(
     print_id: bool = False,
     exec_args: list[str] | None = None,
 ) -> str:
-    cmd = ["omarchy-notification-send", "--app-name", "omatube", "-u", urgency]
+    cmd = ["omarchy-notification-send", "--app-name", "omatube", "-i", ICON_NAME, "-u", urgency]
     if transient:
         cmd.append("--transient")
     if replace_id:
@@ -200,6 +201,18 @@ def resolve_audio_channels(cli_audio: str | None, config_audio: str, canonical_u
             return None
         return AUDIO_CHANNEL_MAP[norm_cfg]
     return None
+
+
+def cleanup_stale_hero_icons(sock_dir: pathlib.Path, max_age_sec: float = 60.0) -> None:
+    if not sock_dir.is_dir():
+        return
+    cutoff = time.time() - max_age_sec
+    for svg_path in sock_dir.glob("hero-*.svg"):
+        try:
+            if svg_path.stat().st_mtime < cutoff:
+                svg_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def pause_running_instances() -> int:
@@ -424,6 +437,21 @@ def cmd_setup(no_reload: bool) -> int:
     else:
         dst_lua.symlink_to(src_lua)
 
+    src_icon = share_file("omatube-symbolic.svg")
+    if src_icon.exists():
+        dst_icon = home / ".local/share/icons/hicolor/scalable/apps/omatube-symbolic.svg"
+        dst_icon.parent.mkdir(parents=True, exist_ok=True)
+        if dst_icon.is_symlink():
+            if dst_icon.resolve() != src_icon.resolve():
+                dst_icon.unlink()
+                dst_icon.symlink_to(src_icon)
+        elif dst_icon.exists():
+            backup_file(dst_icon)
+            dst_icon.unlink()
+            dst_icon.symlink_to(src_icon)
+        else:
+            dst_icon.symlink_to(src_icon)
+
     upsert_block(
         home / ".config/mpv/mpv.conf",
         "# omatube: begin",
@@ -481,6 +509,10 @@ def cmd_remove(no_reload: bool) -> int:
     dst_lua = home / ".config/mpv/scripts/youtube-progress-sync.lua"
     if dst_lua.is_symlink() and dst_lua.resolve().name == "youtube-progress-sync.lua":
         dst_lua.unlink()
+
+    dst_icon = home / ".local/share/icons/hicolor/scalable/apps/omatube-symbolic.svg"
+    if dst_icon.is_symlink() and dst_icon.resolve().name == "omatube-symbolic.svg":
+        dst_icon.unlink()
 
     remove_block(home / ".config/mpv/mpv.conf", "# omatube: begin", "# omatube: end")
     remove_block(home / ".config/mpv/input.conf", "# omatube: begin", "# omatube: end")
@@ -579,6 +611,7 @@ def main() -> int:
     notifications_enabled = bool(playback.get("notifications", True))
     if not dry_run:
         sock_dir.mkdir(parents=True, exist_ok=True)
+        cleanup_stale_hero_icons(sock_dir)
         log_file.parent.mkdir(parents=True, exist_ok=True)
         if notifications_enabled:
             notify_id = notify(
@@ -600,9 +633,12 @@ def main() -> int:
         f"--script-opts-append=omatube-log_file={log_file}",
         f"--script-opts-append=omatube-notifications={'yes' if notifications_enabled else 'no'}",
         f"--script-opts-append=omatube-workspace={cfg['window'].get('workspace', 'special:scratchpad')}",
+        f"--script-opts-append=omatube-runtime_dir={sock_dir}",
     ]
     if notify_id:
         mpv_cmd.append(f"--script-opts-append=omatube-notify_id={notify_id}")
+    if start_sec is not None and start_sec > 0:
+        mpv_cmd.append("--script-opts-append=omatube-started_at=yes")
     if is_youtube_url(canonical_url):
         cookie_spec = cookies_from_browser_spec(playback)
         if cookie_spec:
