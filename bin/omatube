@@ -15,7 +15,7 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 APP_ID = "dk.allandehn.mpv-youtube"
 ICON_NAME = "omatube-symbolic"
 
@@ -45,6 +45,7 @@ DEFAULT_CONFIG = {
         "width": 1280,
         "height": 720,
         "keep_aspect_ratio": True,
+        "cascade_step": 32,
     },
     "bindings": {
         "launch": "SUPER + SHIFT + Y",
@@ -102,7 +103,8 @@ def load_config() -> dict:
                 if isinstance(val, bool):
                     cfg[section][key] = val
             elif isinstance(default_val, int):
-                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                min_val = 0 if key == "cascade_step" else 1
+                if isinstance(val, int) and not isinstance(val, bool) and val >= min_val:
                     cfg[section][key] = val
             elif isinstance(default_val, str):
                 if isinstance(val, str):
@@ -393,24 +395,103 @@ def maybe_reload_hyprland(no_reload: bool) -> None:
 
 
 def build_hyprland_rule(win: dict) -> str:
-    lines = [f'o.window("^{APP_ID.replace(".", r"\\.")}$", {{']
+    escaped_class = APP_ID.replace(".", r"\\.")
     ws = str(win.get("workspace", "")).strip()
     silent = bool(win.get("silent", True))
+    is_float = bool(win.get("float", True))
+    width = int(win.get("width", 1280))
+    height = int(win.get("height", 720))
+    keep_aspect = bool(win.get("keep_aspect_ratio", True))
+    cascade_step = int(win.get("cascade_step", 32))
+
+    common_lines = []
     if ws and ws.lower() != "current":
         ws_val = f"{ws} silent" if silent and not ws.endswith(" silent") else ws
-        lines.append(f'  workspace = "{ws_val}",')
+        common_lines.append(f'workspace = "{ws_val}",')
     if silent:
-        lines.append("  no_initial_focus = true,")
-    if bool(win.get("float", True)):
-        lines.append("  float = true,")
-        lines.append("  center = true,")
-        lines.append(f'  size = {{ {int(win.get("width", 1280))}, {int(win.get("height", 720))} }},')
-        if bool(win.get("keep_aspect_ratio", True)):
-            lines.append("  keep_aspect_ratio = true,")
-    else:
-        lines.append("  tile = true,")
-    lines.append("})")
-    return "\n".join(lines)
+        common_lines.append("no_initial_focus = true,")
+
+    if not is_float or cascade_step <= 0:
+        lines = [f'o.window("^{escaped_class}$", {{']
+        for line in common_lines:
+            lines.append(f"  {line}")
+        if is_float:
+            lines.append("  float = true,")
+            lines.append("  center = true,")
+            lines.append(f"  size = {{ {width}, {height} }},")
+            if keep_aspect:
+                lines.append("  keep_aspect_ratio = true,")
+        else:
+            lines.append("  tile = true,")
+        lines.append("})")
+        return "\n".join(lines)
+
+    rule_body = ['      name = "omatube-window",']
+    for line in common_lines:
+        rule_body.append(f"      {line}")
+    rule_body.append("      float = true,")
+    rule_body.append(f"      size = {{ {width}, {height} }},")
+    rule_body.append(
+        f'      move = string.format("(monitor_w-{width})/2+(%d) (monitor_h-{height})/2+(%d)", off, off),'
+    )
+    if keep_aspect:
+        rule_body.append("      keep_aspect_ratio = true,")
+    rule_fields = "\n".join(rule_body)
+
+    return (
+        "do\n"
+        f'  local app_class = "{APP_ID}"\n'
+        f"  local step = {cascade_step}\n"
+        "  local max_slots = 5\n"
+        "  local slots = {}\n"
+        "  local next_slot = 0\n\n"
+        "  local function pick_slot()\n"
+        "    local used = {}\n"
+        "    local count = 0\n"
+        "    for _, s in pairs(slots) do\n"
+        "      used[s] = true\n"
+        "      count = count + 1\n"
+        "    end\n"
+        "    for s = 0, max_slots - 1 do\n"
+        "      if not used[s] then\n"
+        "        return s\n"
+        "      end\n"
+        "    end\n"
+        "    return count % max_slots\n"
+        "  end\n\n"
+        "  local function rule_for(slot, with_match)\n"
+        "    local off = slot * step\n"
+        "    local r = {\n"
+        f"{rule_fields}\n"
+        "    }\n"
+        "    if with_match then\n"
+        f'      r.match = {{ class = "^{escaped_class}$" }}\n'
+        "    end\n"
+        "    return r\n"
+        "  end\n\n"
+        "  for _, w in ipairs(hl.get_windows()) do\n"
+        "    if w.class == app_class and w.address then\n"
+        "      slots[w.address] = pick_slot()\n"
+        "    end\n"
+        "  end\n"
+        "  next_slot = pick_slot()\n"
+        f'  o.window("^{escaped_class}$", rule_for(next_slot, false))\n\n'
+        '  hl.on("window.open", function(w)\n'
+        "    if w and w.class == app_class and w.address then\n"
+        "      slots[w.address] = next_slot\n"
+        "      next_slot = pick_slot()\n"
+        "      hl.window_rule(rule_for(next_slot, true))\n"
+        "    end\n"
+        "  end)\n\n"
+        '  hl.on("window.destroy", function(w)\n'
+        "    if w and w.address and slots[w.address] ~= nil then\n"
+        "      slots[w.address] = nil\n"
+        "      next_slot = pick_slot()\n"
+        "      hl.window_rule(rule_for(next_slot, true))\n"
+        "    end\n"
+        "  end)\n"
+        "end"
+    )
 
 
 def cmd_setup(no_reload: bool) -> int:
