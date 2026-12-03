@@ -76,6 +76,8 @@ def notify_error(headline: str, detail: str) -> None:
                 "omarchy-notification-send",
                 "--app-name",
                 "omatube",
+                "-i",
+                "omatube-symbolic",
                 "-u",
                 "critical",
                 headline,
