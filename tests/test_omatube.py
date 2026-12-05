@@ -19,6 +19,7 @@ OMATUBE_BIN = REPO_ROOT / "bin" / "omatube"
 OMATUBE_SYNC_BIN = REPO_ROOT / "bin" / "omatube-sync"
 LUA_SCRIPT = REPO_ROOT / "share" / "youtube-progress-sync.lua"
 ICON_SVG = REPO_ROOT / "share" / "omatube-symbolic.svg"
+RELEASE_SCRIPT = REPO_ROOT / "scripts" / "release.sh"
 
 
 def load_omatube_module():
@@ -1018,6 +1019,95 @@ class TestOmatube(unittest.TestCase):
             calls = read_notify_calls(record_file, wait_for=1)
             self.assertEqual(len(calls), 1)
             self.assertIn("Omatube: keyring error", calls[0])
+
+    def test_release_preload_ssh_key(self):
+        script_text = RELEASE_SCRIPT.read_text(encoding="utf-8")
+        subprocess.run(["bash", "-n", str(RELEASE_SCRIPT)], check=True, capture_output=True)
+        if shutil.which("shellcheck"):
+            subprocess.run(["shellcheck", str(RELEASE_SCRIPT)], check=True, capture_output=True)
+
+        # Verify preload_ssh_key is invoked inside `if (( ! DRY )); then` before `git fetch`
+        dry_block_start = script_text.index("if (( ! DRY )); then\n  for cmd in gpg gh;")
+        preload_pos = script_text.index("  preload_ssh_key\n", dry_block_start)
+        fetch_pos = script_text.index("git fetch -q origin main", dry_block_start)
+        self.assertLess(preload_pos, fetch_pos)
+
+        fn_start = script_text.index("preload_ssh_key() {")
+        fn_end = script_text.index("\n}\n", fn_start) + 2
+        fn_body = script_text[fn_start:fn_end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            (ssh_dir / "id_ed25519").write_text("DUMMY PRIVATE KEY\n", encoding="utf-8")
+            (ssh_dir / "id_ed25519.pub").write_text("ssh-ed25519 AAAATEST test@host\n", encoding="utf-8")
+
+            stub_bin = home / "stub-bin"
+            stub_bin.mkdir(parents=True, exist_ok=True)
+            calls_log = home / "ssh-add-calls.jsonl"
+
+            ssh_keygen_stub = stub_bin / "ssh-keygen"
+            ssh_keygen_stub.write_text(
+                "#!/bin/sh\n"
+                "echo '256 SHA256:TESTKEYFP test@host (ED25519)'\n",
+                encoding="utf-8",
+            )
+            ssh_keygen_stub.chmod(0o755)
+
+            ssh_add_stub = stub_bin / "ssh-add"
+            ssh_add_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, os, pathlib, sys\n"
+                f"log = pathlib.Path({str(calls_log)!r})\n"
+                "with log.open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:] == ['-l']:\n"
+                "    out = os.environ.get('STUB_AGENT_OUT', '')\n"
+                "    if out:\n"
+                "        print(out)\n"
+                "    raise SystemExit(int(os.environ.get('STUB_AGENT_RC', '0')))\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            ssh_add_stub.chmod(0o755)
+
+            def run_preload(agent_rc: int, agent_out: str = ""):
+                if calls_log.exists():
+                    calls_log.unlink()
+                env = os.environ.copy()
+                env["HOME"] = tmp
+                env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+                env["STUB_AGENT_RC"] = str(agent_rc)
+                env["STUB_AGENT_OUT"] = agent_out
+                cmd = (
+                    "set -euo pipefail\n"
+                    'die() { echo "DIE: $*" >&2; exit 1; }\n'
+                    + fn_body
+                    + "\npreload_ssh_key\n"
+                )
+                res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, check=True)
+                calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+                return res.stdout, calls
+
+            expected_key = str(ssh_dir / "id_ed25519")
+
+            # 1. Agent reachable, empty (exit 1) -> runs ssh-add -t 2m <key>
+            _, calls = run_preload(1)
+            self.assertEqual(calls, [["-l"], ["-t", "2m", expected_key]])
+
+            # 2. Agent reachable, key already loaded (exit 0 + matching fp) -> skips ssh-add -t 2m
+            _, calls = run_preload(0, "256 SHA256:TESTKEYFP other-comment (ED25519)")
+            self.assertEqual(calls, [["-l"]])
+
+            # 3. Agent reachable, different key loaded -> runs ssh-add -t 2m <key>
+            _, calls = run_preload(0, "256 SHA256:OTHERFP other@host (ED25519)")
+            self.assertEqual(calls, [["-l"], ["-t", "2m", expected_key]])
+
+            # 4. No agent reachable (exit 2) -> prints notice, returns 0, skips ssh-add -t 2m
+            stdout, calls = run_preload(2)
+            self.assertEqual(calls, [["-l"]])
+            self.assertIn("No ssh-agent reachable", stdout)
 
 
 if __name__ == "__main__":
