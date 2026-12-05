@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Sync an mpv YouTube watch position back to the active browser YouTube account."""
 
+import contextlib
 from datetime import datetime, timezone
 import math
 import pathlib
@@ -14,6 +15,7 @@ import urllib.parse
 sys.path.insert(0, "/usr/bin/yt-dlp")
 
 import yt_dlp
+import yt_dlp.cookies as yt_dlp_cookies
 from yt_dlp.utils import traverse_obj
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -94,6 +96,43 @@ def notify_error(headline: str, detail: str) -> None:
         pass
 
 
+def select_gnome_keyring_item(items, browser_keyring_name: str):
+    """Pick the keyring item for browser_keyring_name, preferring matching application attrs."""
+    want_label = f"{browser_keyring_name} Safe Storage"
+    want_app = browser_keyring_name.lower()
+    matching_label = [item for item in items if item.get_label() == want_label]
+    if not matching_label:
+        return None
+    for item in matching_label:
+        app = str((item.get_attributes() or {}).get("application", "")).strip().lower()
+        if app == want_app:
+            return item
+    for item in matching_label:
+        app = str((item.get_attributes() or {}).get("application", "")).strip().lower()
+        if not app or want_app in app:
+            return item
+    return matching_label[0]
+
+
+def install_gnome_keyring_lookup_fix() -> None:
+    """Prefer matching application attributes when yt-dlp reads GNOME Keyring."""
+    ss = getattr(yt_dlp_cookies, "secretstorage", None)
+    orig = getattr(yt_dlp_cookies, "_get_gnome_keyring_password", None)
+    if ss is None or orig is None:
+        return
+
+    def _get_gnome_keyring_password_by_app(browser_keyring_name, logger):
+        with contextlib.closing(ss.dbus_init()) as con:
+            col = ss.get_default_collection(con)
+            item = select_gnome_keyring_item(col.get_all_items(), browser_keyring_name)
+            if item is not None:
+                return item.get_secret()
+            logger.error("failed to read from keyring")
+            return b""
+
+    yt_dlp_cookies._get_gnome_keyring_password = _get_gnome_keyring_password_by_app
+
+
 def build_tracking_url(base_url: str, cpn: str, end_sec: float, start_sec: float | None = None) -> str:
     parsed = urllib.parse.urlparse(base_url)
     qs = urllib.parse.parse_qs(parsed.query)
@@ -144,6 +183,8 @@ def main() -> int:
         if dry_run:
             print("sync_youtube=False (disabled in config.toml)")
         return 0
+
+    install_gnome_keyring_lookup_fix()
 
     opts = {
         "quiet": True,

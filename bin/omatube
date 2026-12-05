@@ -15,7 +15,7 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 APP_ID = "dk.allandehn.mpv-youtube"
 ICON_NAME = "omatube-symbolic"
 
@@ -37,6 +37,7 @@ DEFAULT_CONFIG = {
         "sync_youtube": True,
         "browser": "chromium",
         "keyring": "GNOMEKEYRING",
+        "player_client": "",
     },
     "window": {
         "workspace": "special:scratchpad",
@@ -274,6 +275,14 @@ def cookies_from_browser_spec(playback: dict) -> str | None:
         return None
     keyring = str(playback.get("keyring", "")).strip().lower()
     return f"{browser}+{keyring}" if keyring else browser
+
+
+def youtube_player_client(cli_client: str | None, playback: dict) -> str | None:
+    raw = playback.get("player_client", "") if cli_client is None else cli_client
+    parts = [p.strip() for p in str(raw or "").split(",") if p.strip()]
+    if not parts or (len(parts) == 1 and parts[0].lower() == "default"):
+        return None
+    return ",".join(parts)
 
 
 def parse_timestamp(raw: str | None) -> float | None:
@@ -609,14 +618,16 @@ def print_help() -> None:
     print(
         f"omatube {VERSION} - Scratchpad YouTube mpv launcher\n\n"
         "Usage:\n"
-        "  omatube [--mono|--stereo] [--dry-run] [URL]        Play clipboard URL in mpv\n"
-        "  omatube --resume-last [--mono|--stereo] [--dry-run] Resume the last played YouTube video\n"
+        "  omatube [--mono|--stereo] [--player-client CLIENT] [--dry-run] [URL]\n"
+        "                                                     Play clipboard URL in mpv\n"
+        "  omatube --resume-last [--mono|--stereo] [--player-client CLIENT] [--dry-run]\n"
+        "                                                     Resume the last played YouTube video\n"
         "  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n"
         "  omatube remove [--no-reload]                       Remove omatube user configuration\n"
         "  omatube --version                                  Show version\n"
         "  omatube --help                                     Show this help\n\n"
         "Config:\n"
-        "  ~/.config/omatube/config.toml                      Preferences (audio, window, bindings)\n"
+        "  ~/.config/omatube/config.toml                      Preferences (playback, window, bindings)\n"
     )
 
 
@@ -636,9 +647,12 @@ def main() -> int:
     dry_run = False
     resume_last = False
     cli_audio: str | None = None
+    cli_player_client: str | None = None
     positional: list[str] = []
 
-    for arg in args:
+    i = 0
+    while i < len(args):
+        arg = args[i]
         if arg == "--dry-run":
             dry_run = True
         elif arg == "--resume-last":
@@ -647,8 +661,17 @@ def main() -> int:
             cli_audio = "mono"
         elif arg == "--stereo":
             cli_audio = "stereo"
+        elif arg == "--player-client":
+            if i + 1 >= len(args):
+                sys.stderr.write("omatube: --player-client requires a value\n")
+                return 2
+            i += 1
+            cli_player_client = args[i]
+        elif arg.startswith("--player-client="):
+            cli_player_client = arg.split("=", 1)[1]
         else:
             positional.append(arg)
+        i += 1
 
     cfg = load_config()
     playback = cfg["playback"]
@@ -724,6 +747,9 @@ def main() -> int:
         cookie_spec = cookies_from_browser_spec(playback)
         if cookie_spec:
             mpv_cmd.append(f"--ytdl-raw-options-append=cookies-from-browser={cookie_spec}")
+        player_client = youtube_player_client(cli_player_client, playback)
+        if player_client:
+            mpv_cmd.append(f"--ytdl-raw-options-append=extractor-args=youtube:player_client={player_client}")
     audio_ch = resolve_audio_channels(cli_audio, str(playback.get("audio", "default")), canonical_url)
     if audio_ch:
         mpv_cmd.append(f"--audio-channels={audio_ch}")
