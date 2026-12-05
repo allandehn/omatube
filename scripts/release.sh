@@ -47,6 +47,39 @@ t_tty() {
   return $rc
 }
 
+# Load the SSH key into ssh-agent once for 2m so git fetch/ls-remote/push do not
+# prompt repeatedly. Leaves the terminal attached so ssh-add's prompt is visible.
+preload_ssh_key() {
+  local ssh_key="$HOME/.ssh/id_ed25519"
+  local ssh_pub="$ssh_key.pub"
+  local agent_out="" agent_rc=0 key_fp=""
+
+  if ! command -v ssh-add >/dev/null || ! command -v ssh-keygen >/dev/null; then
+    echo "ssh-add/ssh-keygen not found; continuing without preloading SSH key."
+    return 0
+  fi
+
+  agent_out=$(ssh-add -l 2>/dev/null) || agent_rc=$?
+  if (( agent_rc != 0 && agent_rc != 1 )); then
+    echo "No ssh-agent reachable; continuing without preloading SSH key."
+    return 0
+  fi
+
+  if [[ ! -f $ssh_key || ! -f $ssh_pub ]]; then
+    echo "SSH key $ssh_key not found; continuing without preloading SSH key."
+    return 0
+  fi
+
+  key_fp=$(ssh-keygen -lf "$ssh_pub" 2>/dev/null | awk '{print $2}') || key_fp=""
+  if [[ -n $key_fp ]] && (( agent_rc == 0 )) && grep -Fq -- "$key_fp" <<<"$agent_out"; then
+    echo "SSH key $ssh_key already loaded in ssh-agent."
+    return 0
+  fi
+
+  echo "Loading $ssh_key into ssh-agent for 2m..."
+  ssh-add -t 2m "$ssh_key" || die "ssh-add failed for $ssh_key"
+}
+
 [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: $0 [--dry-run] X.Y.Z [NOTES_FILE]"
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 PKG=omatube-$VER-1-any.pkg.tar.zst
@@ -77,6 +110,7 @@ if (( ! DRY )); then
   t 300 gpg -u "$KEY" --clearsign >/dev/null 2>&1 \
     || die "test signature with $KEY failed (passphrase dialog cancelled or wrong passphrase?)"
   TIMEOUT_HINT=
+  preload_ssh_key
   echo "Checking origin/main and remote tags (SSH passphrase prompt may appear)..."
   t_tty 120 git fetch -q origin main
   [[ $(git rev-parse HEAD) == $(git rev-parse origin/main) ]] \

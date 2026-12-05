@@ -19,6 +19,7 @@ OMATUBE_BIN = REPO_ROOT / "bin" / "omatube"
 OMATUBE_SYNC_BIN = REPO_ROOT / "bin" / "omatube-sync"
 LUA_SCRIPT = REPO_ROOT / "share" / "youtube-progress-sync.lua"
 ICON_SVG = REPO_ROOT / "share" / "omatube-symbolic.svg"
+RELEASE_SCRIPT = REPO_ROOT / "scripts" / "release.sh"
 
 
 def load_omatube_module():
@@ -100,7 +101,7 @@ class TestOmatube(unittest.TestCase):
                 capture_output=True, text=True, env=env, check=True,
             )
             self.assertIn("--wayland-app-id=dk.allandehn.mpv-youtube", res.stdout)
-            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chromium+gnomekeyring", res.stdout)
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=", res.stdout)
             self.assertIn("--start=2053", res.stdout)
             self.assertIn("https://www.youtube.com/watch?v=UIcS6PxnDnQ", res.stdout)
 
@@ -352,7 +353,14 @@ class TestOmatube(unittest.TestCase):
                         os.environ["XDG_RUNTIME_DIR"] = old_rt
 
                 self.assertEqual(paused, 1)
-                self.assertTrue(get_pause()["data"])
+                is_paused = False
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    is_paused = bool(get_pause().get("data"))
+                    if is_paused:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(is_paused)
                 self.assertFalse(stale_path.exists())
             finally:
                 proc.terminate()
@@ -848,6 +856,265 @@ class TestOmatube(unittest.TestCase):
         # Label-only fallback when no application attr matches
         self.assertIs(sync_mod.select_gnome_keyring_item([electron_item], "Chromium"), electron_item)
         self.assertIsNone(sync_mod.select_gnome_keyring_item([other_item], "Chromium"))
+
+        # search_items bypasses broken get_all_items() ghost-item crashes
+        class GhostCollection:
+            def search_items(self, attrs):
+                assert attrs == {"xdg:schema": "chrome_libsecret_os_crypt_password_v2"}
+                return [chromium_item]
+
+            def get_all_items(self):
+                raise RuntimeError("Item does not exist!")
+
+        self.assertEqual(sync_mod.collect_gnome_keyring_items(GhostCollection()), [chromium_item])
+
+        # Smart sync error diagnosis
+        self.assertIn(
+            "Log out and back in".lower(),
+            sync_mod.diagnose_sync_error(RuntimeError("ERROR: Item does not exist!"), "chrome").lower(),
+        )
+        self.assertIn(
+            'browser = "auto"',
+            sync_mod.diagnose_sync_error(RuntimeError("could not find chromium cookies database"), "chromium"),
+        )
+
+    def test_auto_browser_detection_and_firefox_keyring(self):
+        yt_url = "https://youtu.be/UIcS6PxnDnQ"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            stub_bin = home / "stub-bin"
+            stub_bin.mkdir(parents=True, exist_ok=True)
+            omarchy_stub = stub_bin / "omarchy-cmd-default-browser"
+
+            base_env = os.environ.copy()
+            base_env["HOME"] = tmp
+            base_env["XDG_RUNTIME_DIR"] = tmp
+            base_env["PATH"] = f"{stub_bin}:{base_env.get('PATH', '')}"
+
+            cases = [
+                ("google-chrome.desktop", "chrome+gnomekeyring", "chrome"),
+                ("chromium.desktop", "chromium+gnomekeyring", "chromium"),
+                ("brave-browser.desktop", "brave+gnomekeyring", "brave"),
+                ("firefox.desktop", "firefox", "firefox"),
+            ]
+            for desktop_id, expected_cookie, expected_browser in cases:
+                with self.subTest(desktop_id=desktop_id):
+                    omarchy_stub.write_text(f"#!/bin/sh\necho {desktop_id}\n", encoding="utf-8")
+                    omarchy_stub.chmod(0o755)
+                    res = subprocess.run(
+                        [str(OMATUBE_BIN), "--dry-run", yt_url],
+                        capture_output=True, text=True, env=base_env, check=True,
+                    )
+                    self.assertIn(f"--ytdl-raw-options-append=cookies-from-browser={expected_cookie}", res.stdout)
+                    self.assertIn(f"--script-opts-append=omatube-browser={expected_browser}", res.stdout)
+
+            # Explicit browser in config overrides auto-detection
+            omarchy_stub.write_text("#!/bin/sh\necho google-chrome.desktop\n", encoding="utf-8")
+            omarchy_stub.chmod(0o755)
+            cfg_file = home / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text('[playback]\nbrowser = "chromium"\n', encoding="utf-8")
+            res_explicit = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", yt_url],
+                capture_output=True, text=True, env=base_env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chromium+gnomekeyring", res_explicit.stdout)
+            cfg_file.unlink()
+
+            # Profile-directory fallback when browser command returns unknown desktop
+            omarchy_stub.write_text("#!/bin/sh\necho ladybird.desktop\n", encoding="utf-8")
+            xdg_stub = stub_bin / "xdg-settings"
+            xdg_stub.write_text("#!/bin/sh\necho omarchy-browser.desktop\n", encoding="utf-8")
+            xdg_stub.chmod(0o755)
+            (home / ".config/google-chrome").mkdir(parents=True, exist_ok=True)
+            res_profile = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", yt_url],
+                capture_output=True, text=True, env=base_env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_profile.stdout)
+
+    def test_lua_smart_playback_error_notifications(self):
+        if not shutil.which("mpv"):
+            self.skipTest("mpv not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir, record_file = make_notify_stub(tmp_path)
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            cases = [
+                (
+                    "[1.0][e][ytdl_hook] ERROR: Item does not exist!\n",
+                    "Omatube: keyring error",
+                    "stale item",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: could not find chromium cookies database in /home/u/.config/chromium\n",
+                    "Omatube: browser cookies not found",
+                    'browser = "auto"',
+                ),
+                (
+                    "[1.0][e][ffmpeg] https: HTTP error 403 Forbidden\n",
+                    "Omatube: YouTube returned 403",
+                    "player_client",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [youtube] abc: Sign in to confirm you're not a bot.\n",
+                    "Omatube: YouTube sign-in required",
+                    "Sign in to YouTube in chromium",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [youtube] abc: Requested format is not available.\n",
+                    "Omatube: no playable format",
+                    "player_client",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: Unsupported URL: https://chromewebstore.google.com/detail/foo\n",
+                    "Omatube: unsupported URL",
+                    "supported video URL",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [youtube] UIcS6PxnDnQ: Private video.\n",
+                    "Omatube playback failed",
+                    "Private video.",
+                ),
+            ]
+
+            for idx, (log_content, expected_headline, expected_snippet) in enumerate(cases):
+                with self.subTest(expected_headline=expected_headline):
+                    if record_file.exists():
+                        record_file.unlink()
+                    fake_log = tmp_path / f"err-{idx}.log"
+                    fake_log.write_text(log_content, encoding="utf-8")
+                    subprocess.run(
+                        [
+                            "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                            f"--script={LUA_SCRIPT}",
+                            "--script-opts-append=omatube-active=yes",
+                            f"--script-opts-append=omatube-log_file={fake_log}",
+                            "--script-opts-append=omatube-browser=chromium",
+                            "--script-opts-append=omatube-notifications=no",
+                            str(tmp_path / "missing.mp4"),
+                        ],
+                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
+                    calls = read_notify_calls(record_file, wait_for=1)
+                    self.assertEqual(len(calls), 1)
+                    self.assertIn(expected_headline, calls[0])
+                    self.assertTrue(any(expected_snippet in arg for arg in calls[0]), calls[0])
+
+            # Also verify live in-memory log-message capture (no pre-seeded log file on disk)
+            if record_file.exists():
+                record_file.unlink()
+            emit_lua = tmp_path / "emit_err.lua"
+            emit_lua.write_text(
+                'mp.register_event("start-file", function() mp.msg.error("ERROR: Item does not exist!") end)\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--script={LUA_SCRIPT}", f"--script={emit_lua}",
+                    "--script-opts-append=omatube-active=yes",
+                    "--script-opts-append=omatube-notifications=no",
+                    str(tmp_path / "missing.mp4"),
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            calls = read_notify_calls(record_file, wait_for=1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Omatube: keyring error", calls[0])
+
+    def test_release_preload_ssh_key(self):
+        script_text = RELEASE_SCRIPT.read_text(encoding="utf-8")
+        subprocess.run(["bash", "-n", str(RELEASE_SCRIPT)], check=True, capture_output=True)
+        if shutil.which("shellcheck"):
+            subprocess.run(["shellcheck", str(RELEASE_SCRIPT)], check=True, capture_output=True)
+
+        # Verify preload_ssh_key is invoked inside `if (( ! DRY )); then` before `git fetch`
+        dry_block_start = script_text.index("if (( ! DRY )); then\n  for cmd in gpg gh;")
+        preload_pos = script_text.index("  preload_ssh_key\n", dry_block_start)
+        fetch_pos = script_text.index("git fetch -q origin main", dry_block_start)
+        self.assertLess(preload_pos, fetch_pos)
+
+        fn_start = script_text.index("preload_ssh_key() {")
+        fn_end = script_text.index("\n}\n", fn_start) + 2
+        fn_body = script_text[fn_start:fn_end]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            ssh_dir = home / ".ssh"
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            (ssh_dir / "id_ed25519").write_text("DUMMY PRIVATE KEY\n", encoding="utf-8")
+            (ssh_dir / "id_ed25519.pub").write_text("ssh-ed25519 AAAATEST test@host\n", encoding="utf-8")
+
+            stub_bin = home / "stub-bin"
+            stub_bin.mkdir(parents=True, exist_ok=True)
+            calls_log = home / "ssh-add-calls.jsonl"
+
+            ssh_keygen_stub = stub_bin / "ssh-keygen"
+            ssh_keygen_stub.write_text(
+                "#!/bin/sh\n"
+                "echo '256 SHA256:TESTKEYFP test@host (ED25519)'\n",
+                encoding="utf-8",
+            )
+            ssh_keygen_stub.chmod(0o755)
+
+            ssh_add_stub = stub_bin / "ssh-add"
+            ssh_add_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, os, pathlib, sys\n"
+                f"log = pathlib.Path({str(calls_log)!r})\n"
+                "with log.open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if sys.argv[1:] == ['-l']:\n"
+                "    out = os.environ.get('STUB_AGENT_OUT', '')\n"
+                "    if out:\n"
+                "        print(out)\n"
+                "    raise SystemExit(int(os.environ.get('STUB_AGENT_RC', '0')))\n"
+                "raise SystemExit(0)\n",
+                encoding="utf-8",
+            )
+            ssh_add_stub.chmod(0o755)
+
+            def run_preload(agent_rc: int, agent_out: str = ""):
+                if calls_log.exists():
+                    calls_log.unlink()
+                env = os.environ.copy()
+                env["HOME"] = tmp
+                env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+                env["STUB_AGENT_RC"] = str(agent_rc)
+                env["STUB_AGENT_OUT"] = agent_out
+                cmd = (
+                    "set -euo pipefail\n"
+                    'die() { echo "DIE: $*" >&2; exit 1; }\n'
+                    + fn_body
+                    + "\npreload_ssh_key\n"
+                )
+                res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, check=True)
+                calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+                return res.stdout, calls
+
+            expected_key = str(ssh_dir / "id_ed25519")
+
+            # 1. Agent reachable, empty (exit 1) -> runs ssh-add -t 2m <key>
+            _, calls = run_preload(1)
+            self.assertEqual(calls, [["-l"], ["-t", "2m", expected_key]])
+
+            # 2. Agent reachable, key already loaded (exit 0 + matching fp) -> skips ssh-add -t 2m
+            _, calls = run_preload(0, "256 SHA256:TESTKEYFP other-comment (ED25519)")
+            self.assertEqual(calls, [["-l"]])
+
+            # 3. Agent reachable, different key loaded -> runs ssh-add -t 2m <key>
+            _, calls = run_preload(0, "256 SHA256:OTHERFP other@host (ED25519)")
+            self.assertEqual(calls, [["-l"], ["-t", "2m", expected_key]])
+
+            # 4. No agent reachable (exit 2) -> prints notice, returns 0, skips ssh-add -t 2m
+            stdout, calls = run_preload(2)
+            self.assertEqual(calls, [["-l"]])
+            self.assertIn("No ssh-agent reachable", stdout)
 
 
 if __name__ == "__main__":

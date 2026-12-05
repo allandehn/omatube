@@ -10,7 +10,7 @@ Not affiliated with YouTube, Google, or Omarchy.
 - **Resume last video (`Super + Ctrl + Shift + Y`):** Reopens the last played YouTube video from its saved `mpv` position without reading the clipboard (or notifies if an instance is already open on the Scratchpad).
 - **Per-video mono/stereo toggle (`Ctrl + m`):** Toggles mono/stereo inside `mpv` and remembers your choice per video across resumes. Use `omatube --mono` or `omatube --stereo` for a one-off CLI override.
 - **Notifications:** Uses a theme-adaptive `omatube-symbolic` icon and shows a transient `Loading video…` toast on keypress that updates in place to `Now playing · 1h 31m` (fresh) or `Now playing` / `Resuming · 12m 48s (1h 18m left)` with an on-the-fly progress hero icon when starting mid-video (clickable to toggle the Scratchpad), plus persistent clickable error toasts pointing to `~/.local/state/mpv/omatube.log` or `~/.local/state/mpv/yt-sync.log`.
-- **Local + YouTube progress sync:** Saves local `watch_later` state on quit and syncs the watched position back to your active Chromium YouTube account in the background using `yt-dlp`'s `GNOMEKEYRING` cookie decryption.
+- **Local + YouTube progress sync:** Saves local `watch_later` state on quit and syncs the watched position back to your active browser's YouTube account (`browser = "auto"` detects Omarchy's default browser, including Google Chrome, Chromium, Brave, and Firefox) in the background using `yt-dlp`'s cookie decryption.
 
 ## Installation (Fresh Omarchy System)
 
@@ -54,7 +54,9 @@ sudo pacman -Rns omatube
 
 ## Troubleshooting
 
-- Playback logs are written to `~/.local/state/mpv/omatube.log`, and YouTube sync logs (without cookies or auth tokens) are written to `~/.local/state/mpv/yt-sync.log`.
+- Playback logs are written to `~/.local/state/mpv/omatube.log`, and YouTube sync logs (without cookies or auth tokens) are written to `~/.local/state/mpv/yt-sync.log`. Error notifications diagnose common causes (stale GNOME Keyring items, missing browser cookies, HTTP 403, sign-in checks, unavailable formats) and open the log on click.
+- If you switched browsers (for example from Chromium to Google Chrome on Omarchy 4.6), set `browser = "auto"` (or `"chrome"`) under `[playback]` in `~/.config/omatube/config.toml`.
+- If GNOME Keyring reports `Item does not exist!` after deleting or migrating keyring entries, log out and back in to clear `gnome-keyring-daemon`'s stale in-memory item cache.
 - If YouTube rejects `yt-dlp`'s default client with `HTTP error 403 Forbidden`, verify cookies are decrypting (`omatube-sync --dry-run ...`) or override `player_client` under `[playback]` in `~/.config/omatube/config.toml` (or one-off with `omatube --player-client <CLIENT> <URL>`; note that unauthenticated clients like `visionos` require `use_cookies = false`). Clear `player_client` back to `""` once `yt-dlp` updates its defaults.
 - **Duplicate `Chromium Safe Storage` keyring entries:** Some Electron apps store a GNOME Keyring entry labeled `Chromium Safe Storage` with their own `application` attribute. `omatube-sync` matches the `application` attribute automatically, but `yt-dlp` picks the first matching label — which can silently break cookie decryption for `mpv` playback (causing unauthenticated `403` errors). Inspect and remove stale non-Chromium entries with:
   ```bash

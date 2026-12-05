@@ -15,7 +15,7 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 APP_ID = "dk.allandehn.mpv-youtube"
 ICON_NAME = "omatube-symbolic"
 
@@ -35,7 +35,7 @@ DEFAULT_CONFIG = {
         "notifications": True,
         "use_cookies": True,
         "sync_youtube": True,
-        "browser": "chromium",
+        "browser": "auto",
         "keyring": "GNOMEKEYRING",
         "player_client": "",
     },
@@ -230,6 +230,20 @@ def pause_running_instances() -> int:
                 conn.connect(str(sock_path))
                 conn.sendall(b'{"command": ["set_property", "pause", true]}\n')
                 paused += 1
+                try:
+                    deadline = time.monotonic() + 0.2
+                    reply = b""
+                    while b"\n" not in reply:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        conn.settimeout(remaining)
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        reply += chunk
+                except OSError:
+                    pass
         except (ConnectionRefusedError, FileNotFoundError):
             try:
                 sock_path.unlink(missing_ok=True)
@@ -267,12 +281,88 @@ def is_youtube_url(url: str) -> bool:
     return host in YOUTUBE_HOSTS
 
 
+DESKTOP_BROWSER_MAP = (
+    ("google-chrome", "chrome"),
+    ("chromium", "chromium"),
+    ("brave", "brave"),
+    ("firefox", "firefox"),
+    ("librewolf", "firefox"),
+    ("vivaldi", "vivaldi"),
+    ("opera", "opera"),
+    ("microsoft-edge", "edge"),
+    ("msedge", "edge"),
+    ("whale", "whale"),
+    ("chrome", "chrome"),
+    ("edge", "edge"),
+)
+
+BROWSER_PROFILE_CANDIDATES = (
+    (".config/google-chrome", "chrome"),
+    (".config/chromium", "chromium"),
+    (".config/BraveSoftware/Brave-Browser", "brave"),
+    (".mozilla/firefox", "firefox"),
+    (".config/vivaldi", "vivaldi"),
+    (".config/opera", "opera"),
+    (".config/microsoft-edge", "edge"),
+)
+
+
+def map_desktop_to_browser(desktop_id: str) -> str | None:
+    name = (desktop_id or "").strip().lower()
+    if name.endswith(".desktop"):
+        name = name[:-8]
+    if not name or name == "omarchy-browser":
+        return None
+    for token, browser in DESKTOP_BROWSER_MAP:
+        if token in name:
+            return browser
+    return None
+
+
+def detect_default_browser() -> str:
+    for cmd in (
+        ["omarchy-cmd-default-browser"],
+        ["xdg-settings", "get", "default-web-browser"],
+    ):
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                mapped = map_desktop_to_browser(res.stdout.strip())
+                if mapped:
+                    return mapped
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    home = home_dir()
+    for rel_path, browser in BROWSER_PROFILE_CANDIDATES:
+        if (home / rel_path).is_dir():
+            return browser
+    return "chromium"
+
+
+def resolve_browser(configured: str) -> str:
+    val = str(configured or "").strip()
+    if not val:
+        return ""
+    if val.lower() == "auto":
+        return detect_default_browser()
+    return val
+
+
 def cookies_from_browser_spec(playback: dict) -> str | None:
     if not playback.get("use_cookies", True):
         return None
-    browser = str(playback.get("browser", "")).strip()
+    browser = resolve_browser(playback.get("browser", "auto"))
     if not browser:
         return None
+    if browser.lower() == "firefox":
+        return browser
     keyring = str(playback.get("keyring", "")).strip().lower()
     return f"{browser}+{keyring}" if keyring else browser
 
@@ -727,6 +817,7 @@ def main() -> int:
             )
     ipc_sock = sock_dir / f"mpv-{os.getpid()}.sock"
 
+    resolved_browser = resolve_browser(playback.get("browser", "auto"))
     mpv_cmd = [
         "mpv",
         f"--wayland-app-id={APP_ID}",
@@ -739,6 +830,8 @@ def main() -> int:
         f"--script-opts-append=omatube-workspace={cfg['window'].get('workspace', 'special:scratchpad')}",
         f"--script-opts-append=omatube-runtime_dir={sock_dir}",
     ]
+    if resolved_browser:
+        mpv_cmd.append(f"--script-opts-append=omatube-browser={resolved_browser}")
     if notify_id:
         mpv_cmd.append(f"--script-opts-append=omatube-notify_id={notify_id}")
     if start_sec is not None and start_sec > 0:
