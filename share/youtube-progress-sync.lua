@@ -8,6 +8,7 @@ local omatube_notifications = mp.get_opt("omatube-notifications") ~= "no"
 local omatube_workspace = mp.get_opt("omatube-workspace") or "special:scratchpad"
 local omatube_runtime_dir = mp.get_opt("omatube-runtime_dir") or ""
 local omatube_started_at = mp.get_opt("omatube-started_at") == "yes"
+local omatube_browser = mp.get_opt("omatube-browser") or ""
 
 local state = {
     video_id = nil,
@@ -16,7 +17,22 @@ local state = {
     duration = nil,
     synced = false,
     notified_playing = false,
+    log_lines = {},
 }
+
+if omatube_active then
+    mp.enable_messages("warn")
+    mp.register_event("log-message", function(ev)
+        if not (ev and ev.text) then
+            return
+        end
+        local line = string.format("[%s] %s", ev.prefix or "", ev.text:gsub("\r?\n$", ""))
+        table.insert(state.log_lines, line)
+        if #state.log_lines > 64 then
+            table.remove(state.log_lines, 1)
+        end
+    end)
+end
 
 local function extract_video_id(path)
     if not path or type(path) ~= "string" then
@@ -250,6 +266,7 @@ local function reset_state()
     state.duration = nil
     state.synced = false
     state.notified_playing = false
+    state.log_lines = {}
 end
 
 local function sync_progress(reason)
@@ -358,14 +375,83 @@ mp.register_event("seek", function()
     end
 end)
 
+local function read_log_tail(path, max_bytes)
+    if not path or path == "" then
+        return ""
+    end
+    local f = io.open(path, "r")
+    if not f then
+        return ""
+    end
+    local size = f:seek("end") or 0
+    local start = math.max(0, size - (max_bytes or 16384))
+    f:seek("set", start)
+    local content = f:read("*a") or ""
+    f:close()
+    return content
+end
+
+local function diagnose_playback_error(log_text, file_error, browser)
+    local low = (log_text or ""):lower()
+    local browser_label = (browser and browser ~= "") and browser or "your browser"
+
+    if low:find("item does not exist", 1, true) then
+        return "Omatube: keyring error",
+            "GNOME Keyring returned a stale item — log out and back in to clear it"
+    end
+    if low:find("could not find", 1, true) and low:find("cookies database", 1, true) then
+        return "Omatube: browser cookies not found",
+            string.format('No %s cookies found — set browser = "auto" in ~/.config/omatube/config.toml', browser_label)
+    end
+    if low:find("http error 403", 1, true) then
+        return "Omatube: YouTube returned 403",
+            "Check browser cookies/keyring or set player_client in ~/.config/omatube/config.toml"
+    end
+    if low:find("sign in to confirm", 1, true) or low:find("please sign in", 1, true) then
+        return "Omatube: YouTube sign-in required",
+            string.format("Sign in to YouTube in %s or check browser/use_cookies in config.toml", browser_label)
+    end
+    if low:find("requested format is not available", 1, true) then
+        return "Omatube: no playable format",
+            "Check player_client and use_cookies in ~/.config/omatube/config.toml"
+    end
+    if low:find("unsupported url:", 1, true) then
+        return "Omatube: unsupported URL",
+            "Link isn't a supported video URL"
+    end
+
+    local last_ytdl_err = nil
+    for line in (log_text or ""):gmatch("[^\r\n]+") do
+        local msg = line:match("%[ytdl_hook%]%s+ERROR:%s*(.+)$")
+        if msg then
+            last_ytdl_err = msg
+        end
+    end
+    if last_ytdl_err then
+        last_ytdl_err = last_ytdl_err:gsub("^%[youtube%]%s+[%w_%-]+:%s*", "")
+        if #last_ytdl_err > 120 then
+            last_ytdl_err = last_ytdl_err:sub(1, 117) .. "…"
+        end
+        return "Omatube playback failed", last_ytdl_err
+    end
+
+    local err = (file_error and file_error ~= "") and file_error or "loading failed"
+    return "Omatube playback failed", string.format("Error (%s)", err)
+end
+
 mp.register_event("end-file", function(ev)
     if ev and ev.reason == "error" and omatube_active then
-        local err = (ev.file_error and ev.file_error ~= "") and ev.file_error or "loading failed"
+        local combined_log = table.concat(state.log_lines, "\n")
+        local disk_tail = read_log_tail(omatube_log_file, 16384)
+        if disk_tail ~= "" then
+            combined_log = combined_log ~= "" and (disk_tail .. "\n" .. combined_log) or disk_tail
+        end
+        local headline, detail = diagnose_playback_error(combined_log, ev.file_error, omatube_browser)
         local body = (omatube_log_file ~= "")
-            and string.format("Error (%s). Check log: %s", err, short_path(omatube_log_file))
-            or string.format("Error: %s", err)
+            and string.format("%s. Check log: %s", detail, short_path(omatube_log_file))
+            or detail
         local exec_args = (omatube_log_file ~= "") and { "omarchy-launch-editor", omatube_log_file } or nil
-        send_notification("Omatube playback failed", body, {
+        send_notification(headline, body, {
             urgency = "critical",
             transient = false,
             exec_args = exec_args,

@@ -100,7 +100,7 @@ class TestOmatube(unittest.TestCase):
                 capture_output=True, text=True, env=env, check=True,
             )
             self.assertIn("--wayland-app-id=dk.allandehn.mpv-youtube", res.stdout)
-            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chromium+gnomekeyring", res.stdout)
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=", res.stdout)
             self.assertIn("--start=2053", res.stdout)
             self.assertIn("https://www.youtube.com/watch?v=UIcS6PxnDnQ", res.stdout)
 
@@ -848,6 +848,176 @@ class TestOmatube(unittest.TestCase):
         # Label-only fallback when no application attr matches
         self.assertIs(sync_mod.select_gnome_keyring_item([electron_item], "Chromium"), electron_item)
         self.assertIsNone(sync_mod.select_gnome_keyring_item([other_item], "Chromium"))
+
+        # search_items bypasses broken get_all_items() ghost-item crashes
+        class GhostCollection:
+            def search_items(self, attrs):
+                assert attrs == {"xdg:schema": "chrome_libsecret_os_crypt_password_v2"}
+                return [chromium_item]
+
+            def get_all_items(self):
+                raise RuntimeError("Item does not exist!")
+
+        self.assertEqual(sync_mod.collect_gnome_keyring_items(GhostCollection()), [chromium_item])
+
+        # Smart sync error diagnosis
+        self.assertIn(
+            "Log out and back in".lower(),
+            sync_mod.diagnose_sync_error(RuntimeError("ERROR: Item does not exist!"), "chrome").lower(),
+        )
+        self.assertIn(
+            'browser = "auto"',
+            sync_mod.diagnose_sync_error(RuntimeError("could not find chromium cookies database"), "chromium"),
+        )
+
+    def test_auto_browser_detection_and_firefox_keyring(self):
+        yt_url = "https://youtu.be/UIcS6PxnDnQ"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            stub_bin = home / "stub-bin"
+            stub_bin.mkdir(parents=True, exist_ok=True)
+            omarchy_stub = stub_bin / "omarchy-cmd-default-browser"
+
+            base_env = os.environ.copy()
+            base_env["HOME"] = tmp
+            base_env["XDG_RUNTIME_DIR"] = tmp
+            base_env["PATH"] = f"{stub_bin}:{base_env.get('PATH', '')}"
+
+            cases = [
+                ("google-chrome.desktop", "chrome+gnomekeyring", "chrome"),
+                ("chromium.desktop", "chromium+gnomekeyring", "chromium"),
+                ("brave-browser.desktop", "brave+gnomekeyring", "brave"),
+                ("firefox.desktop", "firefox", "firefox"),
+            ]
+            for desktop_id, expected_cookie, expected_browser in cases:
+                with self.subTest(desktop_id=desktop_id):
+                    omarchy_stub.write_text(f"#!/bin/sh\necho {desktop_id}\n", encoding="utf-8")
+                    omarchy_stub.chmod(0o755)
+                    res = subprocess.run(
+                        [str(OMATUBE_BIN), "--dry-run", yt_url],
+                        capture_output=True, text=True, env=base_env, check=True,
+                    )
+                    self.assertIn(f"--ytdl-raw-options-append=cookies-from-browser={expected_cookie}", res.stdout)
+                    self.assertIn(f"--script-opts-append=omatube-browser={expected_browser}", res.stdout)
+
+            # Explicit browser in config overrides auto-detection
+            omarchy_stub.write_text("#!/bin/sh\necho google-chrome.desktop\n", encoding="utf-8")
+            omarchy_stub.chmod(0o755)
+            cfg_file = home / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text('[playback]\nbrowser = "chromium"\n', encoding="utf-8")
+            res_explicit = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", yt_url],
+                capture_output=True, text=True, env=base_env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chromium+gnomekeyring", res_explicit.stdout)
+            cfg_file.unlink()
+
+            # Profile-directory fallback when browser command returns unknown desktop
+            omarchy_stub.write_text("#!/bin/sh\necho ladybird.desktop\n", encoding="utf-8")
+            xdg_stub = stub_bin / "xdg-settings"
+            xdg_stub.write_text("#!/bin/sh\necho omarchy-browser.desktop\n", encoding="utf-8")
+            xdg_stub.chmod(0o755)
+            (home / ".config/google-chrome").mkdir(parents=True, exist_ok=True)
+            res_profile = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", yt_url],
+                capture_output=True, text=True, env=base_env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_profile.stdout)
+
+    def test_lua_smart_playback_error_notifications(self):
+        if not shutil.which("mpv"):
+            self.skipTest("mpv not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir, record_file = make_notify_stub(tmp_path)
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            cases = [
+                (
+                    "[1.0][e][ytdl_hook] ERROR: Item does not exist!\n",
+                    "Omatube: keyring error",
+                    "stale item",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: could not find chromium cookies database in /home/u/.config/chromium\n",
+                    "Omatube: browser cookies not found",
+                    'browser = "auto"',
+                ),
+                (
+                    "[1.0][e][ffmpeg] https: HTTP error 403 Forbidden\n",
+                    "Omatube: YouTube returned 403",
+                    "player_client",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [youtube] abc: Sign in to confirm you're not a bot.\n",
+                    "Omatube: YouTube sign-in required",
+                    "Sign in to YouTube in chromium",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [youtube] abc: Requested format is not available.\n",
+                    "Omatube: no playable format",
+                    "player_client",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: Unsupported URL: https://chromewebstore.google.com/detail/foo\n",
+                    "Omatube: unsupported URL",
+                    "supported video URL",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [youtube] UIcS6PxnDnQ: Private video.\n",
+                    "Omatube playback failed",
+                    "Private video.",
+                ),
+            ]
+
+            for idx, (log_content, expected_headline, expected_snippet) in enumerate(cases):
+                with self.subTest(expected_headline=expected_headline):
+                    if record_file.exists():
+                        record_file.unlink()
+                    fake_log = tmp_path / f"err-{idx}.log"
+                    fake_log.write_text(log_content, encoding="utf-8")
+                    subprocess.run(
+                        [
+                            "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                            f"--script={LUA_SCRIPT}",
+                            "--script-opts-append=omatube-active=yes",
+                            f"--script-opts-append=omatube-log_file={fake_log}",
+                            "--script-opts-append=omatube-browser=chromium",
+                            "--script-opts-append=omatube-notifications=no",
+                            str(tmp_path / "missing.mp4"),
+                        ],
+                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    )
+                    calls = read_notify_calls(record_file, wait_for=1)
+                    self.assertEqual(len(calls), 1)
+                    self.assertIn(expected_headline, calls[0])
+                    self.assertTrue(any(expected_snippet in arg for arg in calls[0]), calls[0])
+
+            # Also verify live in-memory log-message capture (no pre-seeded log file on disk)
+            if record_file.exists():
+                record_file.unlink()
+            emit_lua = tmp_path / "emit_err.lua"
+            emit_lua.write_text(
+                'mp.register_event("start-file", function() mp.msg.error("ERROR: Item does not exist!") end)\n',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--script={LUA_SCRIPT}", f"--script={emit_lua}",
+                    "--script-opts-append=omatube-active=yes",
+                    "--script-opts-append=omatube-notifications=no",
+                    str(tmp_path / "missing.mp4"),
+                ],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            calls = read_notify_calls(record_file, wait_for=1)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("Omatube: keyring error", calls[0])
 
 
 if __name__ == "__main__":

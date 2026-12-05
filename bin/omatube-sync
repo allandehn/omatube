@@ -21,33 +21,107 @@ from yt_dlp.utils import traverse_obj
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 CPN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
 
+DESKTOP_BROWSER_MAP = (
+    ("google-chrome", "chrome"),
+    ("chromium", "chromium"),
+    ("brave", "brave"),
+    ("firefox", "firefox"),
+    ("librewolf", "firefox"),
+    ("vivaldi", "vivaldi"),
+    ("opera", "opera"),
+    ("microsoft-edge", "edge"),
+    ("msedge", "edge"),
+    ("whale", "whale"),
+    ("chrome", "chrome"),
+    ("edge", "edge"),
+)
+
+BROWSER_PROFILE_CANDIDATES = (
+    (".config/google-chrome", "chrome"),
+    (".config/chromium", "chromium"),
+    (".config/BraveSoftware/Brave-Browser", "brave"),
+    (".mozilla/firefox", "firefox"),
+    (".config/vivaldi", "vivaldi"),
+    (".config/opera", "opera"),
+    (".config/microsoft-edge", "edge"),
+)
+
 
 def log_path() -> pathlib.Path:
     return pathlib.Path.home() / ".local/state/mpv/yt-sync.log"
 
 
+def map_desktop_to_browser(desktop_id: str) -> str | None:
+    name = (desktop_id or "").strip().lower()
+    if name.endswith(".desktop"):
+        name = name[:-8]
+    if not name or name == "omarchy-browser":
+        return None
+    for token, browser in DESKTOP_BROWSER_MAP:
+        if token in name:
+            return browser
+    return None
+
+
+def detect_default_browser() -> str:
+    for cmd in (
+        ["omarchy-cmd-default-browser"],
+        ["xdg-settings", "get", "default-web-browser"],
+    ):
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                mapped = map_desktop_to_browser(res.stdout.strip())
+                if mapped:
+                    return mapped
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    home = pathlib.Path.home()
+    for rel_path, browser in BROWSER_PROFILE_CANDIDATES:
+        if (home / rel_path).is_dir():
+            return browser
+    return "chromium"
+
+
+def resolve_browser(configured: str) -> str:
+    val = str(configured or "").strip()
+    if not val or val.lower() == "auto":
+        return detect_default_browser()
+    return val
+
+
 def load_sync_config() -> tuple[bool, str, str | None]:
     cfg_path = pathlib.Path.home() / ".config/omatube/config.toml"
     sync_youtube = True
-    browser = "chromium"
+    raw_browser = "auto"
     keyring: str | None = "GNOMEKEYRING"
 
-    if not cfg_path.exists():
-        return sync_youtube, browser, keyring
-    try:
-        raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
-        return sync_youtube, browser, keyring
+    if cfg_path.exists():
+        try:
+            raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError):
+            raw = {}
 
-    playback = raw.get("playback")
-    if isinstance(playback, dict):
-        if isinstance(playback.get("sync_youtube"), bool):
-            sync_youtube = playback["sync_youtube"]
-        if isinstance(playback.get("browser"), str) and playback["browser"].strip():
-            browser = playback["browser"].strip()
-        if isinstance(playback.get("keyring"), str):
-            kr = playback["keyring"].strip()
-            keyring = kr if kr else None
+        playback = raw.get("playback")
+        if isinstance(playback, dict):
+            if isinstance(playback.get("sync_youtube"), bool):
+                sync_youtube = playback["sync_youtube"]
+            if isinstance(playback.get("browser"), str) and playback["browser"].strip():
+                raw_browser = playback["browser"].strip()
+            if isinstance(playback.get("keyring"), str):
+                kr = playback["keyring"].strip()
+                keyring = kr if kr else None
+
+    browser = resolve_browser(raw_browser)
+    if browser.lower() == "firefox":
+        keyring = None
     return sync_youtube, browser, keyring
 
 
@@ -114,8 +188,34 @@ def select_gnome_keyring_item(items, browser_keyring_name: str):
     return matching_label[0]
 
 
+def collect_gnome_keyring_items(col) -> list:
+    """Read Chromium/Chrome Safe Storage items without tripping on ghost keyring paths."""
+    items: list = []
+    search_items = getattr(col, "search_items", None)
+    if callable(search_items):
+        try:
+            items = list(search_items({"xdg:schema": "chrome_libsecret_os_crypt_password_v2"}))
+        except Exception:
+            items = []
+    if items:
+        return items
+
+    try:
+        it = iter(col.get_all_items())
+    except Exception:
+        return []
+    while True:
+        try:
+            items.append(next(it))
+        except StopIteration:
+            break
+        except Exception:
+            break
+    return items
+
+
 def install_gnome_keyring_lookup_fix() -> None:
-    """Prefer matching application attributes when yt-dlp reads GNOME Keyring."""
+    """Prefer matching application attributes and schema search when yt-dlp reads GNOME Keyring."""
     ss = getattr(yt_dlp_cookies, "secretstorage", None)
     orig = getattr(yt_dlp_cookies, "_get_gnome_keyring_password", None)
     if ss is None or orig is None:
@@ -124,13 +224,36 @@ def install_gnome_keyring_lookup_fix() -> None:
     def _get_gnome_keyring_password_by_app(browser_keyring_name, logger):
         with contextlib.closing(ss.dbus_init()) as con:
             col = ss.get_default_collection(con)
-            item = select_gnome_keyring_item(col.get_all_items(), browser_keyring_name)
+            item = select_gnome_keyring_item(collect_gnome_keyring_items(col), browser_keyring_name)
             if item is not None:
                 return item.get_secret()
             logger.error("failed to read from keyring")
             return b""
 
     yt_dlp_cookies._get_gnome_keyring_password = _get_gnome_keyring_password_by_app
+
+
+def diagnose_sync_error(exc: Exception, browser: str) -> str:
+    msg = str(exc)
+    low = msg.lower()
+    if "item does not exist" in low:
+        return "GNOME Keyring returned a stale item — log out and back in to clear it"
+    if "could not find" in low and "cookies database" in low:
+        return f'No {browser} cookies found — set browser = "auto" in ~/.config/omatube/config.toml'
+    return type(exc).__name__
+
+
+def no_auth_hint(browser: str) -> str:
+    detected = detect_default_browser()
+    if detected and detected.lower() != browser.lower():
+        return (
+            f'No authenticated {browser} YouTube cookies '
+            f'(default browser is {detected} — set browser = "auto" in config.toml)'
+        )
+    return (
+        f"No authenticated {browser} YouTube cookies "
+        "(sign in to YouTube or check duplicate Safe Storage keyring entries)"
+    )
 
 
 def build_tracking_url(base_url: str, cpn: str, end_sec: float, start_sec: float | None = None) -> str:
@@ -211,9 +334,9 @@ def main() -> int:
             if not has_auth:
                 write_log(f"WARN video={video_id} no authenticated {browser} YouTube cookies")
                 if dry_run:
-                    print(f"video_id={video_id} has_auth=False")
+                    print(f"video_id={video_id} browser={browser} has_auth=False")
                 else:
-                    notify_error("Omatube sync failed", f"No authenticated {browser} YouTube cookies")
+                    notify_error("Omatube sync failed", no_auth_hint(browser))
                 return 1
 
             pb_url = traverse_obj(pr, ("playbackTracking", "videostatsPlaybackUrl", "baseUrl"))
@@ -238,7 +361,7 @@ def main() -> int:
 
             if dry_run:
                 print(
-                    f"video_id={video_id} has_auth={has_auth} "
+                    f"video_id={video_id} browser={browser} has_auth={has_auth} "
                     f"has_pb={bool(pb_url)} has_wt={bool(wt_url)} "
                     f"length={length} st={start_sec:.3f} et={end_sec:.3f} cmt={end_sec:.3f}"
                 )
@@ -260,7 +383,7 @@ def main() -> int:
     except Exception as exc:
         write_log(f"ERROR video={video_id} {type(exc).__name__}: {exc}")
         if not dry_run:
-            notify_error("Omatube sync failed", type(exc).__name__)
+            notify_error("Omatube sync failed", diagnose_sync_error(exc, browser))
         return 1
 
 
