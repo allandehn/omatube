@@ -35,7 +35,7 @@ Or run setup from a local checkout:
 
 ## Configuration (`~/.config/omatube/config.toml`)
 
-- `[playback]` settings (`audio`, `pause_existing`, `notifications`, `use_cookies`, `sync_youtube`, `browser`, `keyring`) take effect immediately on the next launch.
+- `[playback]` settings (`audio`, `pause_existing`, `notifications`, `use_cookies`, `sync_youtube`, `browser`, `keyring`, `player_client`) take effect immediately on the next launch.
 - `[window]` and `[bindings]` settings take effect after re-running `omatube setup`.
 
 ## Uninstalling
@@ -55,6 +55,12 @@ sudo pacman -Rns omatube
 ## Troubleshooting
 
 - Playback logs are written to `~/.local/state/mpv/omatube.log`, and YouTube sync logs (without cookies or auth tokens) are written to `~/.local/state/mpv/yt-sync.log`.
+- If YouTube rejects `yt-dlp`'s default client with `HTTP error 403 Forbidden`, verify cookies are decrypting (`omatube-sync --dry-run ...`) or override `player_client` under `[playback]` in `~/.config/omatube/config.toml` (or one-off with `omatube --player-client <CLIENT> <URL>`; note that unauthenticated clients like `visionos` require `use_cookies = false`). Clear `player_client` back to `""` once `yt-dlp` updates its defaults.
+- **Duplicate `Chromium Safe Storage` keyring entries:** Some Electron apps store a GNOME Keyring entry labeled `Chromium Safe Storage` with their own `application` attribute. `omatube-sync` matches the `application` attribute automatically, but `yt-dlp` picks the first matching label — which can silently break cookie decryption for `mpv` playback (causing unauthenticated `403` errors). Inspect and remove stale non-Chromium entries with:
+  ```bash
+  secret-tool search --all xdg:schema chrome_libsecret_os_crypt_password_v2 2>&1 | grep -E '^label =|^attribute\.application ='
+  secret-tool clear xdg:schema chrome_libsecret_os_crypt_password_v2 application <APP_NAME>
+  ```
 - Verify cookie decryption and player tracking extraction without modifying watch history:
   ```bash
   omatube-sync --dry-run UIcS6PxnDnQ 1800 2053

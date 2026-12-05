@@ -754,6 +754,101 @@ class TestOmatube(unittest.TestCase):
         res_reload = subprocess.run([lua_bin, "-e", reload_harness], capture_output=True, text=True, check=True)
         self.assertEqual(res_reload.stdout.strip(), "(monitor_w-1280)/2+(64) (monitor_h-720)/2+(64)")
 
+    def test_youtube_player_client_config_and_cli_override(self):
+        yt_url = "https://youtu.be/UIcS6PxnDnQ"
+        vimeo_url = "https://vimeo.com/123456"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+
+            # Default config (empty player_client) omits extractor-args
+            res_default = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", yt_url],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("extractor-args=youtube:player_client=", res_default.stdout)
+
+            # Config player_client applies to YouTube URLs only and normalizes spaces
+            cfg_file = home / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text('[playback]\nplayer_client = "visionos, tv_simply"\n', encoding="utf-8")
+
+            res_cfg = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", yt_url],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=extractor-args=youtube:player_client=visionos,tv_simply", res_cfg.stdout)
+
+            res_vimeo = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", vimeo_url],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("extractor-args=youtube:player_client=", res_vimeo.stdout)
+
+            # CLI --player-client overrides config (both space and = forms)
+            res_cli = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "--player-client", "visionos", yt_url],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=extractor-args=youtube:player_client=visionos", res_cli.stdout)
+
+            res_cli_eq = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "--player-client=android_vr", yt_url],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=extractor-args=youtube:player_client=android_vr", res_cli_eq.stdout)
+
+            # CLI --player-client default bypasses config override
+            res_reset = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "--player-client", "default", yt_url],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("extractor-args=youtube:player_client=", res_reset.stdout)
+
+            # Missing value exits cleanly with status 2
+            res_missing = subprocess.run(
+                [str(OMATUBE_BIN), "--player-client"],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            self.assertEqual(res_missing.returncode, 2)
+            self.assertIn("--player-client requires a value", res_missing.stderr)
+
+    def test_sync_gnome_keyring_prefers_matching_application(self):
+        sync_mod = load_sync_module()
+
+        class FakeItem:
+            def __init__(self, label, attrs, secret):
+                self._label = label
+                self._attrs = attrs
+                self._secret = secret
+
+            def get_label(self):
+                return self._label
+
+            def get_attributes(self):
+                return self._attrs
+
+            def get_secret(self):
+                return self._secret
+
+        electron_item = FakeItem("Chromium Safe Storage", {"application": "t3code"}, b"wrong-key")
+        chromium_item = FakeItem("Chromium Safe Storage", {"application": "chromium"}, b"right-key")
+        other_item = FakeItem("Brave Safe Storage", {"application": "brave"}, b"brave-key")
+
+        picked = sync_mod.select_gnome_keyring_item([electron_item, other_item, chromium_item], "Chromium")
+        self.assertIs(picked, chromium_item)
+
+        # Substring / missing-app fallback still works (e.g. google-chrome)
+        google_chrome = FakeItem("Chrome Safe Storage", {"application": "google-chrome"}, b"gc-key")
+        self.assertIs(sync_mod.select_gnome_keyring_item([electron_item, google_chrome], "Chrome"), google_chrome)
+
+        # Label-only fallback when no application attr matches
+        self.assertIs(sync_mod.select_gnome_keyring_item([electron_item], "Chromium"), electron_item)
+        self.assertIsNone(sync_mod.select_gnome_keyring_item([other_item], "Chromium"))
+
 
 if __name__ == "__main__":
     unittest.main()

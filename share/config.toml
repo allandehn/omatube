@@ -14,6 +14,7 @@ use_cookies = true        # pass browser cookies to yt-dlp for YouTube playback 
 sync_youtube = true       # sync quit/EOF position back to your YouTube account
 browser = "chromium"      # browser cookie source for YouTube sync (chromium, brave, firefox, ...)
 keyring = "GNOMEKEYRING"  # Linux keyring for Chromium cookies (GNOMEKEYRING, KWALLET6, BASICTEXT)
+player_client = ""        # optional yt-dlp YouTube player_client override (e.g. "visionos"; empty = yt-dlp default)
 
 [window]
 workspace = "special:scratchpad"  # target workspace ("special:scratchpad", "current", "2", ...)
