@@ -353,7 +353,14 @@ class TestOmatube(unittest.TestCase):
                         os.environ["XDG_RUNTIME_DIR"] = old_rt
 
                 self.assertEqual(paused, 1)
-                self.assertTrue(get_pause()["data"])
+                is_paused = False
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    is_paused = bool(get_pause().get("data"))
+                    if is_paused:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(is_paused)
                 self.assertFalse(stale_path.exists())
             finally:
                 proc.terminate()

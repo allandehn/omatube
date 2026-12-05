@@ -230,6 +230,20 @@ def pause_running_instances() -> int:
                 conn.connect(str(sock_path))
                 conn.sendall(b'{"command": ["set_property", "pause", true]}\n')
                 paused += 1
+                try:
+                    deadline = time.monotonic() + 0.2
+                    reply = b""
+                    while b"\n" not in reply:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        conn.settimeout(remaining)
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        reply += chunk
+                except OSError:
+                    pass
         except (ConnectionRefusedError, FileNotFoundError):
             try:
                 sock_path.unlink(missing_ok=True)
