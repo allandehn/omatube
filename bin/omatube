@@ -2,7 +2,10 @@
 """omatube: Scratchpad YouTube mpv launcher, local resume, and environment setup."""
 
 import copy
+from datetime import datetime, timezone
 import hashlib
+import json
+import math
 import os
 import pathlib
 import re
@@ -15,7 +18,7 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.7"
+VERSION = "0.2.8"
 APP_ID = "dk.allandehn.mpv-youtube"
 ICON_NAME = "omatube-symbolic"
 
@@ -46,6 +49,7 @@ DEFAULT_CONFIG = {
         "browser": "auto",
         "keyring": "GNOMEKEYRING",
         "player_client": "",
+        "history_limit": 50,
     },
     "window": {
         "workspace": "special:scratchpad",
@@ -73,6 +77,10 @@ def config_path() -> pathlib.Path:
 
 def last_url_path() -> pathlib.Path:
     return home_dir() / ".local/state/mpv/last-youtube-url"
+
+
+def history_path() -> pathlib.Path:
+    return home_dir() / ".local/state/mpv/omatube-history.json"
 
 
 def mpv_log_path() -> pathlib.Path:
@@ -112,7 +120,7 @@ def load_config() -> dict:
                 if isinstance(val, bool):
                     cfg[section][key] = val
             elif isinstance(default_val, int):
-                min_val = 0 if key == "cascade_step" else 1
+                min_val = 0 if key in ("cascade_step", "history_limit") else 1
                 if isinstance(val, int) and not isinstance(val, bool) and val >= min_val:
                     cfg[section][key] = val
             elif isinstance(default_val, str):
@@ -189,9 +197,13 @@ def read_last_youtube_url() -> str:
         return ""
 
 
-def watch_later_has_audio_channels(canonical_url: str) -> bool:
+def watch_later_file(canonical_url: str) -> pathlib.Path:
     digest = hashlib.md5(canonical_url.encode("utf-8")).hexdigest().upper()
-    wl_file = home_dir() / ".local/state/mpv/watch_later" / digest
+    return home_dir() / ".local/state/mpv/watch_later" / digest
+
+
+def watch_later_has_audio_channels(canonical_url: str) -> bool:
+    wl_file = watch_later_file(canonical_url)
     if not wl_file.is_file():
         return False
     try:
@@ -201,6 +213,359 @@ def watch_later_has_audio_channels(canonical_url: str) -> bool:
     except OSError:
         pass
     return False
+
+
+def watch_later_start(canonical_url: str) -> float | None:
+    wl_file = watch_later_file(canonical_url)
+    if not wl_file.is_file():
+        return None
+    try:
+        for line in wl_file.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("start="):
+                val = float(stripped.split("=", 1)[1])
+                if math.isfinite(val) and val >= 0:
+                    return val
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def format_pos(sec: float) -> str:
+    total = max(0, int(sec))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h {m}m" if m > 0 else f"{h}h"
+    if m > 0:
+        return f"{m}m {s}s" if s > 0 else f"{m}m"
+    return f"{s}s"
+
+
+def format_duration(sec: float) -> str:
+    total = max(0, int(sec + 0.5))
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0 and m > 0:
+        return f"{h}h {m}m"
+    if h > 0:
+        return f"{h}h"
+    if m > 0:
+        return f"{m}m"
+    return f"{s}s"
+
+
+def format_ago(played_at: float, now: float | None = None) -> str:
+    if not played_at or played_at <= 0:
+        return ""
+    ref = time.time() if now is None else now
+    delta = max(0.0, ref - played_at)
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    if delta < 2 * 86400:
+        return "Yesterday"
+    if delta < 30 * 86400:
+        return f"{int(delta // 86400)}d ago"
+    return datetime.fromtimestamp(played_at, timezone.utc).astimezone().strftime("%Y-%m-%d")
+
+
+def _entry_source(url: str, raw_source: str = "") -> str:
+    src = (raw_source or "").strip().lower()
+    if src in ("youtube", "x", "other"):
+        return src
+    if is_youtube_url(url):
+        return "youtube"
+    if is_x_url(url):
+        return "x"
+    return "other"
+
+
+def load_history() -> list[dict]:
+    entries: list[dict] = []
+    path = history_path()
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = []
+        if isinstance(raw, list):
+            seen: set[str] = set()
+            for item in raw:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or "").strip()
+                if not url or not (url.startswith("http://") or url.startswith("https://")) or url in seen:
+                    continue
+                seen.add(url)
+                title = str(item.get("title") or url).strip()
+                raw_pos = item.get("pos")
+                pos = float(raw_pos) if isinstance(raw_pos, (int, float)) and not isinstance(raw_pos, bool) and math.isfinite(raw_pos) and raw_pos >= 0 else 0.0
+                raw_dur = item.get("duration")
+                dur = float(raw_dur) if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and math.isfinite(raw_dur) and raw_dur > 0 else None
+                finished = bool(item.get("finished", False))
+                raw_ts = item.get("played_at")
+                played_at = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) and math.isfinite(raw_ts) and raw_ts > 0 else 0.0
+
+                wl_pos = watch_later_start(url)
+                has_wl = wl_pos is not None
+                if has_wl:
+                    pos = wl_pos
+                    finished = bool(dur and dur > 30 and wl_pos >= dur - 10)
+
+                entries.append({
+                    "url": url,
+                    "title": title,
+                    "pos": pos,
+                    "duration": dur,
+                    "finished": finished,
+                    "played_at": played_at,
+                    "source": _entry_source(url, str(item.get("source") or "")),
+                    "has_watch_later": has_wl,
+                })
+
+    if not entries:
+        last_raw = read_last_youtube_url()
+        if last_raw and (last_raw.startswith("http://") or last_raw.startswith("https://")):
+            canon, _ = normalize_url(last_raw)
+            wl_pos = watch_later_start(canon)
+            entries.append({
+                "url": canon,
+                "title": canon,
+                "pos": wl_pos if wl_pos is not None else 0.0,
+                "duration": None,
+                "finished": False,
+                "played_at": 0.0,
+                "source": _entry_source(canon),
+                "has_watch_later": wl_pos is not None,
+            })
+
+    return entries
+
+
+def _short_url_id(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    if "v" in qs and qs["v"]:
+        return qs["v"][0]
+    segs = [s for s in parsed.path.split("/") if s]
+    return segs[-1] if segs else url
+
+
+def format_history_row(entry: dict, now: float | None = None) -> tuple[str, str, str]:
+    src = entry.get("source", "other")
+    glyph = "󰗃" if src == "youtube" else ("𝕏" if src == "x" else "󰐊")
+
+    label = re.sub(r"[\r\n\t]+", " ", str(entry.get("title") or entry.get("url") or "Video")).strip()
+    if len(label) > 120:
+        label = label[:117].rstrip() + "…"
+
+    pos = float(entry.get("pos") or 0.0)
+    dur = entry.get("duration")
+    finished = bool(entry.get("finished", False))
+
+    parts: list[str] = []
+    if finished:
+        parts.append(f"Watched · {format_duration(dur)}" if dur else "Watched")
+    elif pos >= 5 and dur:
+        left = max(0.0, dur - pos)
+        parts.append(f"{format_pos(pos)} ({format_duration(left)} left)")
+    elif pos >= 5:
+        parts.append(format_pos(pos))
+    elif dur:
+        parts.append(format_duration(dur))
+
+    ago = format_ago(float(entry.get("played_at") or 0.0), now=now)
+    if ago:
+        parts.append(ago)
+
+    if not parts:
+        parts.append("YouTube" if src == "youtube" else ("X" if src == "x" else "Video"))
+
+    return glyph, label, " · ".join(parts)
+
+
+def build_history_menu_rows(entries: list[dict], now: float | None = None) -> list[tuple[str, str, str, dict]]:
+    raw_rows = [(*format_history_row(e, now=now), e) for e in entries]
+    counts: dict[tuple[str, str], int] = {}
+    for _, label, subtext, _ in raw_rows:
+        counts[(label, subtext)] = counts.get((label, subtext), 0) + 1
+
+    out: list[tuple[str, str, str, dict]] = []
+    for glyph, label, subtext, entry in raw_rows:
+        if counts[(label, subtext)] > 1:
+            subtext = f"{subtext} · {_short_url_id(entry['url'])}"
+        out.append((glyph, label, subtext, entry))
+    return out
+
+
+HISTORY_REMOVE_SENTINEL = "__omatube_remove_history__"
+HISTORY_REMOVE_GLYPH = "󰆴"
+HISTORY_REMOVE_LABEL = "Remove from history…"
+HISTORY_REMOVE_SUBTEXT = "Drop entries from list (keeps saved resume progress)"
+
+
+def remove_from_history(urls: set[str]) -> int:
+    """Remove matching URLs from omatube-history.json without touching watch_later progress."""
+    if not urls:
+        return 0
+    path = history_path()
+    removed = 0
+    kept_urls: list[str] = []
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = []
+        if isinstance(raw, list):
+            kept = []
+            for item in raw:
+                if isinstance(item, dict) and str(item.get("url") or "").strip() in urls:
+                    removed += 1
+                    continue
+                kept.append(item)
+                if isinstance(item, dict) and item.get("url"):
+                    kept_urls.append(str(item["url"]).strip())
+            if removed > 0:
+                tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+                tmp_path.write_text(json.dumps(kept) + "\n", encoding="utf-8")
+                os.replace(tmp_path, path)
+
+    # Keep last-youtube-url aligned so a removed item doesn't resurface via the fallback seed.
+    last_url = read_last_youtube_url()
+    if last_url:
+        canon_last, _ = normalize_url(last_url)
+        if last_url in urls or canon_last in urls:
+            if removed == 0:
+                removed = 1
+            if kept_urls:
+                save_last_youtube_url(kept_urls[0])
+            else:
+                try:
+                    last_url_path().unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return removed
+
+
+def pick_history_removals(entries: list[dict], now: float | None = None) -> set[str]:
+    rows = build_history_menu_rows(entries, now=now)
+    if not rows:
+        return set()
+
+    if shutil.which("omarchy-menu-select"):
+        stdin_text = "\n".join(f"{glyph}\t{label}\t{subtext}" for glyph, label, subtext, _ in rows) + "\n"
+        key_map = {f"{label}\t{subtext}": entry["url"] for _, label, subtext, entry in rows}
+        res = subprocess.run(
+            ["omarchy-menu-select", "Remove from History", "--", "--multiple", "--width", "760", "--maxheight", "520"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return set()
+        try:
+            selected = json.loads(res.stdout)
+        except ValueError:
+            return set()
+        if not isinstance(selected, list):
+            return set()
+        return {key_map[val] for val in selected if isinstance(val, str) and val in key_map}
+
+    plain_lines = [f"{glyph}  {label} — {subtext}" for glyph, label, subtext, _ in rows]
+    plain_map = {line: row[3]["url"] for line, row in zip(plain_lines, rows)}
+    stdin_text = "\n".join(plain_lines) + "\n"
+
+    if shutil.which("fzf"):
+        res = subprocess.run(
+            ["fzf", "--multi", "--prompt", "Remove from History > ", "--height", "40%", "--reverse"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return set()
+        return {plain_map[line] for line in res.stdout.splitlines() if line in plain_map}
+
+    if shutil.which("walker"):
+        res = subprocess.run(
+            ["walker", "--dmenu", "-p", "Remove from History"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return set()
+        picked = res.stdout.rstrip("\r\n")
+        return {plain_map[picked]} if picked in plain_map else set()
+
+    notify("Omatube", "No menu picker found (omarchy-menu-select, walker, or fzf)", urgency="normal", transient=True)
+    return set()
+
+
+def pick_history_entry(entries: list[dict], now: float | None = None, *, allow_remove: bool = True) -> dict | None:
+    rows = build_history_menu_rows(entries, now=now)
+    if not rows:
+        return None
+
+    if shutil.which("omarchy-menu-select"):
+        menu_lines = [f"{glyph}\t{label}\t{subtext}" for glyph, label, subtext, _ in rows]
+        key_map: dict[str, dict] = {f"{label}\t{subtext}": entry for _, label, subtext, entry in rows}
+        if allow_remove:
+            menu_lines.append(f"{HISTORY_REMOVE_GLYPH}\t{HISTORY_REMOVE_LABEL}\t{HISTORY_REMOVE_SUBTEXT}")
+            key_map[f"{HISTORY_REMOVE_LABEL}\t{HISTORY_REMOVE_SUBTEXT}"] = {"url": HISTORY_REMOVE_SENTINEL}
+        stdin_text = "\n".join(menu_lines) + "\n"
+        res = subprocess.run(
+            ["omarchy-menu-select", "Omatube History", "--", "--width", "760", "--maxheight", "520"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return key_map.get(res.stdout.rstrip("\r\n"))
+
+    plain_lines = [f"{glyph}  {label} — {subtext}" for glyph, label, subtext, _ in rows]
+    plain_map: dict[str, dict] = {line: row[3] for line, row in zip(plain_lines, rows)}
+    if allow_remove:
+        remove_line = f"{HISTORY_REMOVE_GLYPH}  {HISTORY_REMOVE_LABEL} — {HISTORY_REMOVE_SUBTEXT}"
+        plain_lines.append(remove_line)
+        plain_map[remove_line] = {"url": HISTORY_REMOVE_SENTINEL}
+    stdin_text = "\n".join(plain_lines) + "\n"
+
+    if shutil.which("walker"):
+        res = subprocess.run(
+            ["walker", "--dmenu", "-p", "Omatube History"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return plain_map.get(res.stdout.rstrip("\r\n"))
+
+    if shutil.which("fzf"):
+        res = subprocess.run(
+            ["fzf", "--prompt", "Omatube History > ", "--height", "40%", "--reverse"],
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        return plain_map.get(res.stdout.rstrip("\r\n"))
+
+    notify("Omatube", "No menu picker found (omarchy-menu-select, walker, or fzf)", urgency="normal", transient=True)
+    return None
 
 
 def resolve_audio_channels(cli_audio: str | None, config_audio: str, canonical_url: str) -> str | None:
@@ -743,7 +1108,7 @@ def cmd_setup(no_reload: bool) -> int:
     if launch_bind:
         bind_lines.append(f'o.rebind("{launch_bind}", "Play clipboard URL in mpv", "{cmd}")')
     if resume_bind:
-        bind_lines.append(f'o.rebind("{resume_bind}", "Resume last YouTube video in mpv", "{cmd} --resume-last")')
+        bind_lines.append(f'o.rebind("{resume_bind}", "Resume or browse Omatube history", "{cmd} --resume-last")')
 
     bindings_path = home / ".config/hypr/bindings.lua"
     if bind_lines:
@@ -784,12 +1149,15 @@ def cmd_remove(no_reload: bool) -> int:
 
 def print_help() -> None:
     print(
-        f"omatube {VERSION} - Scratchpad YouTube mpv launcher\n\n"
+        f"omatube {VERSION} - Scratchpad YouTube & X mpv launcher\n\n"
         "Usage:\n"
         "  omatube [--mono|--stereo] [--player-client CLIENT] [--dry-run] [URL]\n"
         "                                                     Play clipboard URL in mpv\n"
         "  omatube --resume-last [--mono|--stereo] [--player-client CLIENT] [--dry-run]\n"
-        "                                                     Resume the last played YouTube or X video\n"
+        "                                                     Resume last video, or pick from history if multiple exist\n"
+        "  omatube --history [--print] [--mono|--stereo] [--player-client CLIENT] [--dry-run]\n"
+        "                                                     Always open playback history picker (or --print list)\n"
+        "  omatube --history-remove                           Remove entries from history (keeps saved progress)\n"
         "  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n"
         "  omatube remove [--no-reload]                       Remove omatube user configuration\n"
         "  omatube --version                                  Show version\n"
@@ -814,6 +1182,9 @@ def main() -> int:
 
     dry_run = False
     resume_last = False
+    show_history = False
+    remove_history = False
+    print_history = False
     cli_audio: str | None = None
     cli_player_client: str | None = None
     positional: list[str] = []
@@ -825,6 +1196,12 @@ def main() -> int:
             dry_run = True
         elif arg == "--resume-last":
             resume_last = True
+        elif arg == "--history":
+            show_history = True
+        elif arg == "--history-remove":
+            remove_history = True
+        elif arg == "--print":
+            print_history = True
         elif arg == "--mono":
             cli_audio = "mono"
         elif arg == "--stereo":
@@ -843,20 +1220,86 @@ def main() -> int:
 
     cfg = load_config()
     playback = cfg["playback"]
+    explicit_start = False
+    loading_message = "Loading video…"
 
-    if resume_last:
-        if not dry_run and window_is_running():
-            notify("Omatube", "Already open on Scratchpad (Super+S)", urgency="low", transient=True)
-            return 0
-        raw = read_last_youtube_url()
-        if not raw or not (raw.startswith("http://") or raw.startswith("https://")):
+    if remove_history:
+        entries = load_history()
+        if not entries:
             if dry_run:
-                print("IGNORED: No last played YouTube or X video found")
+                print("IGNORED: No playback history found")
             else:
-                notify("Omatube", "No last played YouTube or X video found", urgency="low", transient=True)
+                notify("Omatube", "No playback history yet", urgency="low", transient=True)
             return 0
-        canonical_url, _ = normalize_url(raw)
-        start_sec = None
+        to_remove = pick_history_removals(entries)
+        if not to_remove:
+            return 0
+        count = remove_from_history(to_remove)
+        if count > 0:
+            msg = f"Removed {count} {'item' if count == 1 else 'items'} from history"
+            if dry_run:
+                print(msg)
+            elif bool(playback.get("notifications", True)):
+                notify("Omatube", msg, urgency="low", transient=True)
+        return 0
+
+    if show_history or resume_last:
+        entries = load_history()
+        if not entries:
+            if dry_run or print_history:
+                print("IGNORED: No playback history found" if show_history else "IGNORED: No last played YouTube or X video found")
+            else:
+                notify(
+                    "Omatube",
+                    "No playback history yet" if show_history else "No last played YouTube or X video found",
+                    urgency="low",
+                    transient=True,
+                )
+            return 0
+        if show_history and print_history:
+            for glyph, label, subtext, _ in build_history_menu_rows(entries):
+                print(f"{glyph}  {label} — {subtext}")
+            return 0
+
+        if not show_history and len(entries) == 1:
+            if not dry_run and window_is_running():
+                notify("Omatube", "Already open on Scratchpad (Super+S)", urgency="low", transient=True)
+                return 0
+            chosen = entries[0]
+            loading_message = "Resuming last video…"
+        else:
+            chosen = pick_history_entry(entries)
+            if not chosen:
+                return 0
+            if chosen.get("url") == HISTORY_REMOVE_SENTINEL:
+                to_remove = pick_history_removals(entries)
+                if to_remove:
+                    count = remove_from_history(to_remove)
+                    if count > 0:
+                        msg = f"Removed {count} {'item' if count == 1 else 'items'} from history"
+                        if dry_run:
+                            print(msg)
+                        elif bool(playback.get("notifications", True)):
+                            notify("Omatube", msg, urgency="low", transient=True)
+                return 0
+            loading_message = "Loading video…"
+
+        canonical_url, _ = normalize_url(chosen["url"])
+        if chosen.get("has_watch_later"):
+            start_sec = None
+            if loading_message == "Loading video…":
+                loading_message = "Resuming video…"
+        elif not chosen.get("finished") and float(chosen.get("pos") or 0.0) >= 5.0:
+            start_sec = float(chosen["pos"])
+            if loading_message == "Loading video…":
+                loading_message = "Resuming video…"
+        else:
+            start_sec = None
+        if not dry_run:
+            if playback.get("pause_existing", True):
+                pause_running_instances()
+            if is_resumable_url(canonical_url):
+                save_last_youtube_url(canonical_url)
     else:
         raw = positional[0] if positional else read_clipboard()
         url = raw.strip()
@@ -871,6 +1314,7 @@ def main() -> int:
             return 0
 
         canonical_url, start_sec = normalize_url(url)
+        explicit_start = start_sec is not None and start_sec > 0
         if not dry_run:
             if playback.get("pause_existing", True):
                 pause_running_instances()
@@ -888,7 +1332,7 @@ def main() -> int:
         if notifications_enabled:
             notify_id = notify(
                 "Omatube",
-                "Resuming last video…" if resume_last else "Loading video…",
+                loading_message,
                 urgency="low",
                 transient=True,
                 print_id=True,
@@ -896,6 +1340,7 @@ def main() -> int:
     ipc_sock = sock_dir / f"mpv-{os.getpid()}.sock"
 
     resolved_browser = resolve_browser(playback.get("browser", "auto"))
+    history_limit = int(playback.get("history_limit", 50))
     mpv_cmd = [
         "mpv",
         f"--wayland-app-id={APP_ID}",
@@ -907,12 +1352,15 @@ def main() -> int:
         f"--script-opts-append=omatube-notifications={'yes' if notifications_enabled else 'no'}",
         f"--script-opts-append=omatube-workspace={cfg['window'].get('workspace', 'special:scratchpad')}",
         f"--script-opts-append=omatube-runtime_dir={sock_dir}",
+        f"--script-opts-append=omatube-history_limit={history_limit}",
     ]
+    if is_resumable_url(canonical_url):
+        mpv_cmd.append(f"--script-opts-append=omatube-history_url={canonical_url}")
     if resolved_browser:
         mpv_cmd.append(f"--script-opts-append=omatube-browser={resolved_browser}")
     if notify_id:
         mpv_cmd.append(f"--script-opts-append=omatube-notify_id={notify_id}")
-    if start_sec is not None and start_sec > 0:
+    if explicit_start:
         mpv_cmd.append("--script-opts-append=omatube-started_at=yes")
     is_yt = is_youtube_url(canonical_url)
     is_x = is_x_url(canonical_url)

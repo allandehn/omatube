@@ -1,6 +1,8 @@
 -- Sync YouTube watch position to Chromium's YouTube session on mpv exit/end,
 -- and emit in-place "Now playing" / clickable error notifications for omatube.
 
+local utils = require("mp.utils")
+
 local omatube_active = mp.get_opt("omatube-active") == "yes"
 local omatube_notify_id = mp.get_opt("omatube-notify_id") or ""
 local omatube_log_file = mp.get_opt("omatube-log_file") or ""
@@ -9,14 +11,21 @@ local omatube_workspace = mp.get_opt("omatube-workspace") or "special:scratchpad
 local omatube_runtime_dir = mp.get_opt("omatube-runtime_dir") or ""
 local omatube_started_at = mp.get_opt("omatube-started_at") == "yes"
 local omatube_browser = mp.get_opt("omatube-browser") or ""
+local omatube_history_url = mp.get_opt("omatube-history_url") or ""
+local omatube_history_limit = tonumber(mp.get_opt("omatube-history_limit")) or 50
+local initial_file_seen = false
 
 local state = {
     video_id = nil,
+    history_url = nil,
+    title = nil,
     start_pos = nil,
     last_pos = nil,
     duration = nil,
     synced = false,
     notified_playing = false,
+    history_loaded = false,
+    history_saved_final = false,
     log_lines = {},
 }
 
@@ -261,12 +270,114 @@ end
 
 local function reset_state()
     state.video_id = nil
+    state.history_url = nil
+    state.title = nil
     state.start_pos = nil
     state.last_pos = nil
     state.duration = nil
     state.synced = false
     state.notified_playing = false
+    state.history_loaded = false
+    state.history_saved_final = false
     state.log_lines = {}
+end
+
+local function history_source_for(url)
+    if url:find("^https://www%.youtube%.com/") then
+        return "youtube"
+    end
+    if url:find("^https://x%.com/") then
+        return "x"
+    end
+    return "other"
+end
+
+local function record_history(reason)
+    if not omatube_active or omatube_history_limit <= 0 then
+        return
+    end
+    if not state.history_url or state.history_url == "" then
+        return
+    end
+    local home = os.getenv("HOME")
+    if not home or home == "" then
+        return
+    end
+
+    local dir = home .. "/.local/state/mpv"
+    local path = dir .. "/omatube-history.json"
+    local entries = {}
+    local existing = io.open(path, "r")
+    if existing then
+        local raw = existing:read("*a")
+        existing:close()
+        if raw and raw ~= "" then
+            local parsed = utils.parse_json(raw)
+            if type(parsed) == "table" then
+                entries = parsed
+            end
+        end
+    end
+
+    local dur = is_finite_number(state.duration) and state.duration > 0 and state.duration or nil
+    local pos = is_finite_number(state.last_pos) and math.max(0, state.last_pos) or 0
+    local finished = false
+    if reason == "eof" and dur then
+        pos = dur
+        finished = true
+    elseif dur and dur > 30 and pos >= (dur - 10) then
+        finished = true
+    end
+
+    local title = (state.title and state.title ~= "") and state.title or state.history_url
+    title = title:gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if title == "" then
+        title = state.history_url
+    end
+
+    local updated = {
+        {
+            url = state.history_url,
+            title = title,
+            pos = math.floor(pos * 10 + 0.5) / 10,
+            duration = dur and (math.floor(dur * 10 + 0.5) / 10) or nil,
+            finished = finished,
+            played_at = os.time(),
+            source = history_source_for(state.history_url),
+        },
+    }
+
+    for _, item in ipairs(entries) do
+        if #updated >= omatube_history_limit then
+            break
+        end
+        if type(item) == "table" and type(item.url) == "string" and item.url ~= "" and item.url ~= state.history_url then
+            table.insert(updated, item)
+        end
+    end
+
+    local encoded = utils.format_json(updated)
+    if not encoded then
+        return
+    end
+
+    local pid = mp.get_property_number("pid") or os.time()
+    local tmp_path = string.format("%s/omatube-history.json.%d.tmp", dir, pid)
+    local out = io.open(tmp_path, "w")
+    if not out then
+        mp.command_native({
+            name = "subprocess",
+            playback_only = false,
+            args = { "mkdir", "-p", dir },
+        })
+        out = io.open(tmp_path, "w")
+    end
+    if not out then
+        return
+    end
+    out:write(encoded .. "\n")
+    out:close()
+    os.rename(tmp_path, path)
 end
 
 local function sync_progress(reason)
@@ -308,27 +419,46 @@ mp.register_event("start-file", function()
     state.video_id = extract_video_id(mp.get_property("path"))
     if state.video_id then
         save_last_youtube_url(state.video_id)
+        state.history_url = "https://www.youtube.com/watch?v=" .. state.video_id
+    elseif not initial_file_seen and omatube_history_url ~= "" then
+        state.history_url = omatube_history_url
     end
+    initial_file_seen = true
 end)
 
 mp.register_event("file-loaded", function()
-    if not (omatube_active and omatube_notifications) or state.notified_playing then
+    if not omatube_active then
         return
     end
-    state.notified_playing = true
-    local title = mp.get_property("media-title") or mp.get_property("filename") or "Video"
-    local exec_args = nil
-    local special_name = omatube_workspace:match("^special:([^%s]+)")
-    if special_name then
-        exec_args = { "hyprctl", "dispatch", "togglespecialworkspace", special_name }
-    end
 
+    local title = mp.get_property("media-title") or mp.get_property("filename") or "Video"
     local pos = mp.get_property_number("time-pos") or mp.get_property_number("playback-time") or 0
     if not is_finite_number(pos) or pos < 0 then
         pos = 0
     end
     local dur = mp.get_property_number("duration") or state.duration
     local has_dur = is_finite_number(dur) and dur > 0
+
+    state.title = title
+    state.last_pos = pos
+    if has_dur then
+        state.duration = dur
+    end
+    if not state.history_loaded then
+        state.history_loaded = true
+        record_history("loaded")
+    end
+
+    if not omatube_notifications or state.notified_playing then
+        return
+    end
+    state.notified_playing = true
+    local exec_args = nil
+    local special_name = omatube_workspace:match("^special:([^%s]+)")
+    if special_name then
+        exec_args = { "hyprctl", "dispatch", "togglespecialworkspace", special_name }
+    end
+
     local is_mid = (omatube_started_at and pos >= 1) or (not omatube_started_at and pos >= 5)
 
     local headline = "Now playing"
@@ -354,11 +484,14 @@ mp.register_event("file-loaded", function()
 end)
 
 mp.observe_property("time-pos", "number", function(_, val)
-    if not state.video_id or not val then
+    if not val or not is_finite_number(val) then
+        return
+    end
+    if not state.video_id and not state.history_url then
         return
     end
     state.last_pos = val
-    if state.start_pos == nil then
+    if state.video_id and state.start_pos == nil then
         state.start_pos = val
     end
 end)
@@ -474,9 +607,17 @@ mp.register_event("end-file", function(ev)
             exec_args = exec_args,
         })
     end
+    if state.history_loaded and not state.history_saved_final then
+        state.history_saved_final = true
+        record_history(ev and ev.reason or "end")
+    end
     sync_progress(ev and ev.reason or "end")
 end)
 
 mp.register_event("shutdown", function()
+    if state.history_loaded and not state.history_saved_final then
+        state.history_saved_final = true
+        record_history("quit")
+    end
     sync_progress("quit")
 end)

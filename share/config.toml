@@ -16,6 +16,7 @@ sync_youtube = true       # sync quit/EOF position back to your YouTube account
 browser = "auto"          # browser cookie source ("auto" detects Omarchy's default browser; or "chrome", "chromium", "brave", "firefox", ...)
 keyring = "GNOMEKEYRING"  # Linux keyring for Chromium-based browser cookies (GNOMEKEYRING, KWALLET6, BASICTEXT)
 player_client = ""        # optional yt-dlp YouTube player_client override (e.g. "visionos"; empty = yt-dlp default)
+history_limit = 50        # max recent YouTube/X videos stored in ~/.local/state/mpv/omatube-history.json (0 to disable)
 
 [window]
 workspace = "special:scratchpad"  # target workspace ("special:scratchpad", "current", "2", ...)

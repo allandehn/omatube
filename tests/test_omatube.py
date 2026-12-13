@@ -254,6 +254,7 @@ class TestOmatube(unittest.TestCase):
             self.assertIn(r"dk\\.allandehn\\.mpv-youtube", first_hypr)
             self.assertIn("SUPER + SHIFT + Y", first_bindings)
             self.assertIn("SUPER + CTRL + SHIFT + Y", first_bindings)
+            self.assertNotIn("SUPER + ALT + Y", first_bindings)
 
             # Second setup run must be strictly idempotent
             subprocess.run([str(OMATUBE_BIN), "setup", "--no-reload"], env=env, check=True, capture_output=True)
@@ -1312,6 +1313,285 @@ class TestOmatube(unittest.TestCase):
             )
             self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_resume.stdout)
             self.assertIn("https://x.com/mattwalshblog/status/2130674609909616844", res_resume.stdout)
+
+    def test_lua_records_history_dedup_and_limit(self):
+        if not shutil.which("mpv") or not shutil.which("ffmpeg"):
+            self.skipTest("mpv or ffmpeg not installed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir, _ = make_notify_stub(tmp_path)
+            vid = tmp_path / "podcast.mkv"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:r=1:d=5464",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", str(vid),
+                ],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+            )
+            quit_lua = tmp_path / "quit_soon.lua"
+            quit_lua.write_text(
+                'mp.register_event("playback-restart", function() mp.add_timeout(0.05, function() mp.command("quit") end) end)\n',
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            def run_mpv(history_url: str, start: int = 0, limit: int = 2, active: bool = True):
+                cmd = [
+                    "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                    f"--script={LUA_SCRIPT}", f"--script={quit_lua}",
+                    "--script-opts-append=omatube-notifications=no",
+                    f"--script-opts-append=omatube-history_limit={limit}",
+                ]
+                if active:
+                    cmd.append("--script-opts-append=omatube-active=yes")
+                if history_url:
+                    cmd.append(f"--script-opts-append=omatube-history_url={history_url}")
+                if start > 0:
+                    cmd.append(f"--start={start}")
+                cmd.append(str(vid))
+                subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+            hist_file = tmp_path / ".local/state/mpv/omatube-history.json"
+            x_url = "https://x.com/mattwalshblog/status/2130674609909616844"
+            yt_url1 = "https://www.youtube.com/watch?v=UIcS6PxnDnQ"
+            yt_url2 = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+            # 1. Non-omatube mpv does not write history
+            run_mpv(x_url, start=768, active=False)
+            self.assertFalse(hist_file.exists())
+
+            # 2. history_limit = 0 disables recording
+            run_mpv(x_url, start=768, limit=0)
+            self.assertFalse(hist_file.exists())
+
+            # 3. Record X video at 768s
+            run_mpv(x_url, start=768, limit=2)
+            entries = json.loads(hist_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(entries[0]["url"], x_url)
+            self.assertEqual(entries[0]["source"], "x")
+            self.assertAlmostEqual(entries[0]["pos"], 768.0, delta=2.0)
+            self.assertAlmostEqual(entries[0]["duration"], 5464.0, delta=2.0)
+            self.assertFalse(entries[0]["finished"])
+
+            # 4. Second video prepends; re-playing first deduplicates and moves to top
+            run_mpv(yt_url1, start=120, limit=2)
+            run_mpv(x_url, start=900, limit=2)
+            entries = json.loads(hist_file.read_text(encoding="utf-8"))
+            self.assertEqual([e["url"] for e in entries], [x_url, yt_url1])
+            self.assertAlmostEqual(entries[0]["pos"], 900.0, delta=2.0)
+
+            # 5. Third video trims to history_limit = 2
+            run_mpv(yt_url2, start=0, limit=2)
+            entries = json.loads(hist_file.read_text(encoding="utf-8"))
+            self.assertEqual([e["url"] for e in entries], [yt_url2, x_url])
+
+    def test_history_picker_formatting_watch_later_and_launch(self):
+        yt_url = "https://www.youtube.com/watch?v=UIcS6PxnDnQ"
+        x_url = "https://x.com/mattwalshblog/status/2130674609909616844"
+        watched_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            stub_bin = home / "stub-bin"
+            stub_bin.mkdir(parents=True, exist_ok=True)
+            select_log = home / "select-stdin.txt"
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+            # 1. Empty history -> IGNORED
+            res_empty = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--print"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("IGNORED: No playback history found", res_empty.stdout)
+
+            # 2. Day-1 seed from last-youtube-url when history file doesn't exist yet
+            state_dir = home / ".local/state/mpv"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "last-youtube-url").write_text(yt_url + "\n", encoding="utf-8")
+            res_seed = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--print"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(yt_url, res_seed.stdout)
+
+            # 3. Populate history + live watch_later override for X video
+            now = int(time.time())
+            history = [
+                {
+                    "url": yt_url,
+                    "title": "Linux Window Managers Deep Dive",
+                    "pos": 768.0,
+                    "duration": 5464.0,
+                    "finished": False,
+                    "played_at": now - 7200,
+                    "source": "youtube",
+                },
+                {
+                    "url": x_url,
+                    "title": "Long X Podcast",
+                    "pos": 60.0,
+                    "duration": 3600.0,
+                    "finished": False,
+                    "played_at": now - 86400,
+                    "source": "x",
+                },
+                {
+                    "url": watched_url,
+                    "title": "Finished Video",
+                    "pos": 840.0,
+                    "duration": 840.0,
+                    "finished": True,
+                    "played_at": now - 3 * 86400,
+                    "source": "youtube",
+                },
+            ]
+            (state_dir / "omatube-history.json").write_text(json.dumps(history), encoding="utf-8")
+            wl_dir = state_dir / "watch_later"
+            wl_dir.mkdir(parents=True, exist_ok=True)
+            x_digest = hashlib.md5(x_url.encode("utf-8")).hexdigest().upper()
+            (wl_dir / x_digest).write_text("start=1458.0\n", encoding="utf-8")
+
+            res_print = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--print"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("Linux Window Managers Deep Dive — 12m 48s (1h 18m left) · 2h ago", res_print.stdout)
+            # Live watch_later (1458s = 24m 18s) overrides stale 60s in JSON
+            self.assertIn("Long X Podcast — 24m 18s (35m left) · Yesterday", res_print.stdout)
+            self.assertIn("Finished Video — Watched · 14m · 3d ago", res_print.stdout)
+
+            # 4. Duplicate (label, subtext) disambiguation
+            dups = [
+                {"url": yt_url, "title": "Same Title", "pos": 0, "duration": 600, "finished": False, "played_at": now, "source": "youtube"},
+                {"url": watched_url, "title": "Same Title", "pos": 0, "duration": 600, "finished": False, "played_at": now, "source": "youtube"},
+            ]
+            dup_rows = self.mod.build_history_menu_rows(dups, now=now)
+            self.assertNotEqual(dup_rows[0][2], dup_rows[1][2])
+            self.assertIn("UIcS6PxnDnQ", dup_rows[0][2])
+            self.assertIn("dQw4w9WgXcQ", dup_rows[1][2])
+
+            # 5. Stub omarchy-menu-select picking rows (watch_later resume, fallback --start, watched replay, cancel, remove)
+            menu_stub = stub_bin / "omarchy-menu-select"
+            menu_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, os, pathlib, sys\n"
+                "data = sys.stdin.read()\n"
+                f"pathlib.Path({str(select_log)!r}).write_text(data, encoding='utf-8')\n"
+                "lines = data.splitlines()\n"
+                "if '--multiple' in sys.argv[1:]:\n"
+                "    raw = os.environ.get('PICK_MULTI', '')\n"
+                "    if not raw:\n"
+                "        raise SystemExit(1)\n"
+                "    out = []\n"
+                "    for idx in (int(x) for x in raw.split(',')):\n"
+                "        parts = lines[idx].split('\\t')\n"
+                "        out.append(f'{parts[1]}\\t{parts[2]}')\n"
+                "    print(json.dumps(out))\n"
+                "    raise SystemExit(0)\n"
+                "idx = int(os.environ.get('PICK_INDEX', '-1'))\n"
+                "if idx < 0:\n"
+                "    raise SystemExit(1)\n"
+                "parts = lines[idx].split('\\t')\n"
+                "print(f'{parts[1]}\\t{parts[2]}')\n",
+                encoding="utf-8",
+            )
+            menu_stub.chmod(0o755)
+
+            # Pick index 0 (YouTube in-progress WITHOUT watch_later -> fallback --start=768, NO started_at=yes)
+            env["PICK_INDEX"] = "0"
+            res_pick0 = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(yt_url, res_pick0.stdout)
+            self.assertIn("--start=768", res_pick0.stdout)
+            self.assertNotIn("omatube-started_at=yes", res_pick0.stdout)
+            self.assertIn(f"--script-opts-append=omatube-history_url={yt_url}", res_pick0.stdout)
+            # Confirm 3-column glyph\tlabel\tsubtext format was piped to omarchy-menu-select
+            piped = select_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(piped[0].split("\t")), 3)
+
+            # Pick index 1 (X video WITH watch_later -> relies on watch_later, NO --start)
+            env["PICK_INDEX"] = "1"
+            res_pick1 = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(x_url, res_pick1.stdout)
+            self.assertNotIn("--start=", res_pick1.stdout)
+
+            # Pick index 2 (Watched video -> replays fresh, NO --start)
+            env["PICK_INDEX"] = "2"
+            res_pick2 = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(watched_url, res_pick2.stdout)
+            self.assertNotIn("--start=", res_pick2.stdout)
+
+            # Cancel picker -> exits 0 with no output
+            env["PICK_INDEX"] = "-1"
+            res_cancel = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertEqual(res_cancel.stdout.strip(), "")
+
+            # --resume-last opens picker when multiple history items exist (row 0 = most recent)
+            env["PICK_INDEX"] = "0"
+            res_multi_resume = subprocess.run(
+                [str(OMATUBE_BIN), "--resume-last", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(yt_url, res_multi_resume.stdout)
+
+            # --resume-last with only 1 history entry skips picker and resumes immediately
+            (state_dir / "omatube-history.json").write_text(json.dumps([history[1]]), encoding="utf-8")
+            select_log.unlink()
+            res_single_resume = subprocess.run(
+                [str(OMATUBE_BIN), "--resume-last", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertFalse(select_log.exists())
+            self.assertIn(x_url, res_single_resume.stdout)
+            self.assertNotIn("--start=", res_single_resume.stdout)
+
+            # 6. Remove entries via "Remove from history…" row (keeps watch_later progress intact!)
+            (state_dir / "omatube-history.json").write_text(json.dumps(history), encoding="utf-8")
+            (state_dir / "last-youtube-url").write_text(yt_url + "\n", encoding="utf-8")
+            env["PICK_INDEX"] = "3"  # last row = "Remove from history…"
+            env["PICK_MULTI"] = "0,1"  # remove yt_url and x_url
+            res_remove = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("Removed 2 items from history", res_remove.stdout)
+            remaining = json.loads((state_dir / "omatube-history.json").read_text(encoding="utf-8"))
+            self.assertEqual([e["url"] for e in remaining], [watched_url])
+            # last-youtube-url updated to remaining entry; watch_later for removed x_url untouched!
+            self.assertEqual((state_dir / "last-youtube-url").read_text(encoding="utf-8").strip(), watched_url)
+            self.assertTrue((wl_dir / x_digest).is_file())
+            self.assertIn("start=1458.0", (wl_dir / x_digest).read_text(encoding="utf-8"))
+
+            # 7. --history-remove removes last remaining entry and clears stale last-youtube-url
+            env["PICK_MULTI"] = "0"
+            res_remove_last = subprocess.run(
+                [str(OMATUBE_BIN), "--history-remove", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("Removed 1 item from history", res_remove_last.stdout)
+            self.assertEqual(json.loads((state_dir / "omatube-history.json").read_text(encoding="utf-8")), [])
+            self.assertFalse((state_dir / "last-youtube-url").exists())
 
 
 if __name__ == "__main__":
