@@ -411,6 +411,15 @@ local function diagnose_playback_error(log_text, file_error, browser)
         return "Omatube: YouTube sign-in required",
             string.format("Sign in to YouTube in %s or check browser/use_cookies in config.toml", browser_label)
     end
+    if low:find("[twitter]", 1, true) and (
+        low:find("cookies-from-browser", 1, true)
+        or low:find("not authorized", 1, true)
+        or low:find("nsfw", 1, true)
+        or low:find("login", 1, true)
+    ) then
+        return "Omatube: X sign-in required",
+            string.format("Sign in to X in %s or check browser/x_cookies in config.toml", browser_label)
+    end
     if low:find("requested format is not available", 1, true) then
         return "Omatube: no playable format",
             "Check player_client and use_cookies in ~/.config/omatube/config.toml"

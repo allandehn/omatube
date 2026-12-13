@@ -11,6 +11,7 @@ audio = "default"
 pause_existing = true     # pause other omatube instances when launching a new URL
 notifications = true      # show loading and "Now playing" toasts (errors always notify)
 use_cookies = true        # pass browser cookies to yt-dlp for YouTube playback (avoids bot checks & enables Premium/age-gated streams)
+x_cookies = true          # pass browser cookies to yt-dlp for X/Twitter playback (age-gated/NSFW posts & avoids guest-token limits)
 sync_youtube = true       # sync quit/EOF position back to your YouTube account
 browser = "auto"          # browser cookie source ("auto" detects Omarchy's default browser; or "chrome", "chromium", "brave", "firefox", ...)
 keyring = "GNOMEKEYRING"  # Linux keyring for Chromium-based browser cookies (GNOMEKEYRING, KWALLET6, BASICTEXT)

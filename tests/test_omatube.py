@@ -966,6 +966,11 @@ class TestOmatube(unittest.TestCase):
                     "Sign in to YouTube in chromium",
                 ),
                 (
+                    "[1.0][e][ytdl_hook] ERROR: [twitter] 2130674609909616844: NSFW tweet requires authentication. Use --cookies-from-browser or --cookies for the authentication.\n",
+                    "Omatube: X sign-in required",
+                    "Sign in to X in chromium",
+                ),
+                (
                     "[1.0][e][ytdl_hook] ERROR: [youtube] abc: Requested format is not available.\n",
                     "Omatube: no playable format",
                     "player_client",
@@ -1115,6 +1120,108 @@ class TestOmatube(unittest.TestCase):
             stdout, calls = run_preload(2)
             self.assertEqual(calls, [["-l"]])
             self.assertIn("No ssh-agent reachable", stdout)
+
+    def test_x_url_canonicalization_cookies_and_resume(self):
+        norm = self.mod.normalize_url
+        cases = [
+            (
+                "https://x.com/MattWalshBlog/status/2130674609909616844/video/1",
+                ("https://x.com/mattwalshblog/status/2130674609909616844", None),
+            ),
+            (
+                "https://x.com/MattWalshBlog/status/2130674609909616844/video/2?s=20&t=abc123",
+                ("https://x.com/mattwalshblog/status/2130674609909616844/video/2", None),
+            ),
+            (
+                "https://twitter.com/User/statuses/1234567890?s=46&t=xyz",
+                ("https://x.com/user/status/1234567890", None),
+            ),
+            (
+                "https://mobile.twitter.com/i/web/status/1234567890?s=20",
+                ("https://x.com/i/status/1234567890", None),
+            ),
+            (
+                "https://vxtwitter.com/User/status/1234567890/video/1",
+                ("https://x.com/user/status/1234567890", None),
+            ),
+            (
+                "https://fxtwitter.com/User/status/1234567890",
+                ("https://x.com/user/status/1234567890", None),
+            ),
+            (
+                "https://fixupx.com/User/status/1234567890",
+                ("https://x.com/user/status/1234567890", None),
+            ),
+            (
+                "https://x.com/i/broadcasts/1OyKAWmXYZ?s=20",
+                ("https://x.com/i/broadcasts/1OyKAWmXYZ", None),
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(norm(raw), expected)
+                self.assertTrue(self.mod.is_x_url(expected[0]))
+                self.assertTrue(self.mod.is_resumable_url(expected[0]))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+
+            cfg_file = home / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text(
+                '[playback]\nuse_cookies = true\nbrowser = "chrome"\nplayer_client = "visionos"\n',
+                encoding="utf-8",
+            )
+
+            # X URL gets canonicalized + browser cookies, never YouTube player_client
+            res_x = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://x.com/MattWalshBlog/status/2130674609909616844/video/1?s=20"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_x.stdout)
+            self.assertNotIn("extractor-args=youtube:player_client=", res_x.stdout)
+            self.assertIn("https://x.com/mattwalshblog/status/2130674609909616844", res_x.stdout)
+            self.assertNotIn("?s=20", res_x.stdout)
+
+            # x_cookies = false omits cookies on X URLs while keeping YouTube cookies enabled
+            cfg_file.write_text('[playback]\nuse_cookies = true\nx_cookies = false\nbrowser = "chrome"\n', encoding="utf-8")
+            res_nocookies = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://x.com/MattWalshBlog/status/2130674609909616844/video/1"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("cookies-from-browser", res_nocookies.stdout)
+
+            res_yt_still_on = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_yt_still_on.stdout)
+
+            # use_cookies = false with x_cookies = true still passes cookies on X URLs
+            cfg_file.write_text('[playback]\nuse_cookies = false\nx_cookies = true\nbrowser = "chrome"\n', encoding="utf-8")
+            res_x_only = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://x.com/MattWalshBlog/status/2130674609909616844/video/1"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_x_only.stdout)
+
+            # --resume-last works for saved X URLs
+            cfg_file.write_text('[playback]\nuse_cookies = true\nbrowser = "chrome"\n', encoding="utf-8")
+            state_dir = home / ".local/state/mpv"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "last-youtube-url").write_text(
+                "https://x.com/mattwalshblog/status/2130674609909616844\n",
+                encoding="utf-8",
+            )
+            res_resume = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "--resume-last"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_resume.stdout)
+            self.assertIn("https://x.com/mattwalshblog/status/2130674609909616844", res_resume.stdout)
 
 
 if __name__ == "__main__":

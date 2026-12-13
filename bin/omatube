@@ -15,13 +15,16 @@ import time
 import tomllib
 import urllib.parse
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 APP_ID = "dk.allandehn.mpv-youtube"
 ICON_NAME = "omatube-symbolic"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+X_STATUS_ID_RE = re.compile(r"^\d+$")
+X_BROADCAST_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 HMS_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$", re.IGNORECASE)
 YOUTUBE_HOSTS = {"youtu.be", "youtube.com", "youtube-nocookie.com"}
+X_HOSTS = {"x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com"}
 
 AUDIO_CHANNEL_MAP = {
     "mono": "mono",
@@ -34,6 +37,7 @@ DEFAULT_CONFIG = {
         "pause_existing": True,
         "notifications": True,
         "use_cookies": True,
+        "x_cookies": True,
         "sync_youtube": True,
         "browser": "auto",
         "keyring": "GNOMEKEYRING",
@@ -281,6 +285,15 @@ def is_youtube_url(url: str) -> bool:
     return host in YOUTUBE_HOSTS
 
 
+def is_x_url(url: str) -> bool:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    for prefix in ("www.", "m.", "mobile."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+            break
+    return host in X_HOSTS
+
+
 DESKTOP_BROWSER_MAP = (
     ("google-chrome", "chrome"),
     ("chromium", "chromium"),
@@ -355,8 +368,8 @@ def resolve_browser(configured: str) -> str:
     return val
 
 
-def cookies_from_browser_spec(playback: dict) -> str | None:
-    if not playback.get("use_cookies", True):
+def cookies_from_browser_spec(playback: dict, *, flag_key: str = "use_cookies") -> str | None:
+    if not playback.get(flag_key, True):
         return None
     browser = resolve_browser(playback.get("browser", "auto"))
     if not browser:
@@ -434,6 +447,66 @@ def normalize_youtube_url(url: str) -> tuple[str, float | None]:
     )
     start_sec = parse_timestamp(raw_ts)
     return f"https://www.youtube.com/watch?v={video_id}", start_sec
+
+
+def normalize_x_url(url: str) -> str:
+    """Canonicalize X/Twitter status & broadcast URLs, stripping tracking params."""
+    if not is_x_url(url):
+        return url
+
+    parsed = urllib.parse.urlparse(url)
+    segments = [s for s in parsed.path.split("/") if s]
+
+    # /i/web/status/<id>[/video/<n>] -> /i/status/<id>[/video/<n>]
+    if (
+        len(segments) >= 4
+        and segments[0].lower() == "i"
+        and segments[1].lower() == "web"
+        and segments[2].lower() in ("status", "statuses")
+        and X_STATUS_ID_RE.match(segments[3])
+    ):
+        user = "i"
+        status_id = segments[3]
+        rest = segments[4:]
+    # /<user>/status[es]/<id>[/video/<n>]
+    elif (
+        len(segments) >= 3
+        and segments[1].lower() in ("status", "statuses")
+        and X_STATUS_ID_RE.match(segments[2])
+    ):
+        user = segments[0].lower()
+        status_id = segments[2]
+        rest = segments[3:]
+    # /i/broadcasts/<id>
+    elif (
+        len(segments) >= 3
+        and segments[0].lower() == "i"
+        and segments[1].lower() == "broadcasts"
+        and X_BROADCAST_ID_RE.match(segments[2])
+    ):
+        return f"https://x.com/i/broadcasts/{segments[2]}"
+    else:
+        return url
+
+    video_suffix = ""
+    if len(rest) >= 2 and rest[0].lower() == "video" and rest[1].isdigit():
+        idx = int(rest[1])
+        if idx > 1:
+            video_suffix = f"/video/{idx}"
+    return f"https://x.com/{user}/status/{status_id}{video_suffix}"
+
+
+def normalize_url(url: str) -> tuple[str, float | None]:
+    """Return (canonical_url, start_seconds) for YouTube and X URLs, else (url, None)."""
+    if is_youtube_url(url):
+        return normalize_youtube_url(url)
+    if is_x_url(url):
+        return normalize_x_url(url), None
+    return url, None
+
+
+def is_resumable_url(url: str) -> bool:
+    return url.startswith("https://www.youtube.com/watch?v=") or is_x_url(url)
 
 
 def omatube_command() -> str:
@@ -777,7 +850,7 @@ def main() -> int:
             else:
                 notify("mpv YouTube", "No last played YouTube video found", urgency="low", transient=True)
             return 0
-        canonical_url, _ = normalize_youtube_url(raw)
+        canonical_url, _ = normalize_url(raw)
         start_sec = None
     else:
         raw = positional[0] if positional else read_clipboard()
@@ -792,11 +865,11 @@ def main() -> int:
                 notify("mpv clipboard", "Clipboard does not contain a URL", urgency="low", transient=True)
             return 0
 
-        canonical_url, start_sec = normalize_youtube_url(url)
+        canonical_url, start_sec = normalize_url(url)
         if not dry_run:
             if playback.get("pause_existing", True):
                 pause_running_instances()
-            if canonical_url.startswith("https://www.youtube.com/watch?v="):
+            if is_resumable_url(canonical_url):
                 save_last_youtube_url(canonical_url)
 
     sock_dir = ipc_dir()
@@ -836,13 +909,19 @@ def main() -> int:
         mpv_cmd.append(f"--script-opts-append=omatube-notify_id={notify_id}")
     if start_sec is not None and start_sec > 0:
         mpv_cmd.append("--script-opts-append=omatube-started_at=yes")
-    if is_youtube_url(canonical_url):
-        cookie_spec = cookies_from_browser_spec(playback)
+    is_yt = is_youtube_url(canonical_url)
+    is_x = is_x_url(canonical_url)
+    if is_yt:
+        cookie_spec = cookies_from_browser_spec(playback, flag_key="use_cookies")
         if cookie_spec:
             mpv_cmd.append(f"--ytdl-raw-options-append=cookies-from-browser={cookie_spec}")
         player_client = youtube_player_client(cli_player_client, playback)
         if player_client:
             mpv_cmd.append(f"--ytdl-raw-options-append=extractor-args=youtube:player_client={player_client}")
+    elif is_x:
+        cookie_spec = cookies_from_browser_spec(playback, flag_key="x_cookies")
+        if cookie_spec:
+            mpv_cmd.append(f"--ytdl-raw-options-append=cookies-from-browser={cookie_spec}")
     audio_ch = resolve_audio_channels(cli_audio, str(playback.get("audio", "default")), canonical_url)
     if audio_ch:
         mpv_cmd.append(f"--audio-channels={audio_ch}")
