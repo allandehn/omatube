@@ -403,6 +403,23 @@ local function diagnose_playback_error(log_text, file_error, browser)
         return "Omatube: browser cookies not found",
             string.format('No %s cookies found — set browser = "auto" in ~/.config/omatube/config.toml', browser_label)
     end
+    if low:find("[twitter]", 1, true) then
+        if
+            low:find("cookies-from-browser", 1, true)
+            or low:find("not authorized", 1, true)
+            or low:find("nsfw", 1, true)
+            or low:find("age-restricted", 1, true)
+            or low:find("login required", 1, true)
+            or low:find("must be logged in", 1, true)
+        then
+            return "Omatube: X sign-in required",
+                string.format("Sign in to X in %s and set x_cookies = true in ~/.config/omatube/config.toml", browser_label)
+        end
+        if low:find("http error 403", 1, true) then
+            return "Omatube: X returned 403",
+                "Try setting x_cookies = true (or check browser cookies) in ~/.config/omatube/config.toml"
+        end
+    end
     if low:find("http error 403", 1, true) then
         return "Omatube: YouTube returned 403",
             "Check browser cookies/keyring or set player_client in ~/.config/omatube/config.toml"
