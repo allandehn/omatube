@@ -20,8 +20,12 @@ APP_ID = "dk.allandehn.mpv-youtube"
 ICON_NAME = "omatube-symbolic"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
-X_STATUS_ID_RE = re.compile(r"^\d+$")
+X_STATUS_ID_RE = re.compile(r"^[0-9]+$")
+X_VIDEO_INDEX_RE = re.compile(r"^[0-9]+$")
 X_BROADCAST_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+X_RESUMABLE_RE = re.compile(
+    r"^https://x\.com/(?:[^/?#]+/status/[0-9]+(?:/video/[0-9]+)?|i/broadcasts/[A-Za-z0-9_-]+)$"
+)
 HMS_RE = re.compile(r"^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$", re.IGNORECASE)
 YOUTUBE_HOSTS = {"youtu.be", "youtube.com", "youtube-nocookie.com"}
 X_HOSTS = {"x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com", "fixvx.com"}
@@ -37,7 +41,7 @@ DEFAULT_CONFIG = {
         "pause_existing": True,
         "notifications": True,
         "use_cookies": True,
-        "x_cookies": True,
+        "x_cookies": False,
         "sync_youtube": True,
         "browser": "auto",
         "keyring": "GNOMEKEYRING",
@@ -369,7 +373,8 @@ def resolve_browser(configured: str) -> str:
 
 
 def cookies_from_browser_spec(playback: dict, *, flag_key: str = "use_cookies") -> str | None:
-    if not playback.get(flag_key, True):
+    default_enabled = bool(DEFAULT_CONFIG["playback"].get(flag_key, False))
+    if not playback.get(flag_key, default_enabled):
         return None
     browser = resolve_browser(playback.get("browser", "auto"))
     if not browser:
@@ -450,7 +455,7 @@ def normalize_youtube_url(url: str) -> tuple[str, float | None]:
 
 
 def normalize_x_url(url: str) -> str:
-    """Canonicalize X/Twitter status & broadcast URLs, stripping tracking params."""
+    """Canonicalize X/Twitter status, broadcast, and space URLs, stripping tracking params."""
     if not is_x_url(url):
         return url
 
@@ -463,7 +468,7 @@ def normalize_x_url(url: str) -> str:
         and segments[0].lower() == "i"
         and segments[1].lower() == "web"
         and segments[2].lower() in ("status", "statuses")
-        and X_STATUS_ID_RE.match(segments[3])
+        and X_STATUS_ID_RE.fullmatch(segments[3])
     ):
         user = "i"
         status_id = segments[3]
@@ -472,24 +477,24 @@ def normalize_x_url(url: str) -> str:
     elif (
         len(segments) >= 3
         and segments[1].lower() in ("status", "statuses")
-        and X_STATUS_ID_RE.match(segments[2])
+        and X_STATUS_ID_RE.fullmatch(segments[2])
     ):
         user = segments[0].lower()
         status_id = segments[2]
         rest = segments[3:]
-    # /i/broadcasts/<id>
+    # /i/broadcasts/<id> or /i/spaces/<id>
     elif (
         len(segments) >= 3
         and segments[0].lower() == "i"
-        and segments[1].lower() == "broadcasts"
-        and X_BROADCAST_ID_RE.match(segments[2])
+        and segments[1].lower() in ("broadcasts", "spaces")
+        and X_BROADCAST_ID_RE.fullmatch(segments[2])
     ):
-        return f"https://x.com/i/broadcasts/{segments[2]}"
+        return f"https://x.com/i/{segments[1].lower()}/{segments[2]}"
     else:
         return url
 
     video_suffix = ""
-    if len(rest) >= 2 and rest[0].lower() == "video" and rest[1].isdigit():
+    if len(rest) >= 2 and rest[0].lower() == "video" and X_VIDEO_INDEX_RE.fullmatch(rest[1]):
         idx = int(rest[1])
         if idx > 1:
             video_suffix = f"/video/{idx}"
@@ -506,7 +511,7 @@ def normalize_url(url: str) -> tuple[str, float | None]:
 
 
 def is_resumable_url(url: str) -> bool:
-    return url.startswith("https://www.youtube.com/watch?v=") or is_x_url(url)
+    return url.startswith("https://www.youtube.com/watch?v=") or bool(X_RESUMABLE_RE.fullmatch(url))
 
 
 def omatube_command() -> str:
@@ -784,7 +789,7 @@ def print_help() -> None:
         "  omatube [--mono|--stereo] [--player-client CLIENT] [--dry-run] [URL]\n"
         "                                                     Play clipboard URL in mpv\n"
         "  omatube --resume-last [--mono|--stereo] [--player-client CLIENT] [--dry-run]\n"
-        "                                                     Resume the last played YouTube video\n"
+        "                                                     Resume the last played YouTube or X video\n"
         "  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n"
         "  omatube remove [--no-reload]                       Remove omatube user configuration\n"
         "  omatube --version                                  Show version\n"
@@ -841,14 +846,14 @@ def main() -> int:
 
     if resume_last:
         if not dry_run and window_is_running():
-            notify("mpv YouTube", "Already open on Scratchpad (Super+S)", urgency="low", transient=True)
+            notify("Omatube", "Already open on Scratchpad (Super+S)", urgency="low", transient=True)
             return 0
         raw = read_last_youtube_url()
         if not raw or not (raw.startswith("http://") or raw.startswith("https://")):
             if dry_run:
-                print("IGNORED: No last played YouTube video found")
+                print("IGNORED: No last played YouTube or X video found")
             else:
-                notify("mpv YouTube", "No last played YouTube video found", urgency="low", transient=True)
+                notify("Omatube", "No last played YouTube or X video found", urgency="low", transient=True)
             return 0
         canonical_url, _ = normalize_url(raw)
         start_sec = None

@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import socket
 import subprocess
@@ -968,7 +969,17 @@ class TestOmatube(unittest.TestCase):
                 (
                     "[1.0][e][ytdl_hook] ERROR: [twitter] 2130674609909616844: NSFW tweet requires authentication. Use --cookies-from-browser or --cookies for the authentication.\n",
                     "Omatube: X sign-in required",
-                    "Sign in to X in chromium",
+                    "x_cookies = true",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [twitter] 2130674609909616844: HTTP Error 403: Forbidden\n",
+                    "Omatube: X returned 403",
+                    "x_cookies = true",
+                ),
+                (
+                    "[1.0][e][ytdl_hook] ERROR: [twitter] 2130674609909616844: login page redirect unavailable\n",
+                    "Omatube playback failed",
+                    "login page redirect unavailable",
                 ),
                 (
                     "[1.0][e][ytdl_hook] ERROR: [youtube] abc: Requested format is not available.\n",
@@ -1032,37 +1043,37 @@ class TestOmatube(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertIn("Omatube: keyring error", calls[0])
 
-    def test_release_preload_ssh_key(self):
+    def test_release_load_github_key(self):
         script_text = RELEASE_SCRIPT.read_text(encoding="utf-8")
         subprocess.run(["bash", "-n", str(RELEASE_SCRIPT)], check=True, capture_output=True)
         if shutil.which("shellcheck"):
             subprocess.run(["shellcheck", str(RELEASE_SCRIPT)], check=True, capture_output=True)
 
-        # Verify preload_ssh_key is invoked inside `if (( ! DRY )); then` before `git fetch`
-        dry_block_start = script_text.index("if (( ! DRY )); then\n  for cmd in gpg gh;")
-        preload_pos = script_text.index("  preload_ssh_key\n", dry_block_start)
-        fetch_pos = script_text.index("git fetch -q origin main", dry_block_start)
-        self.assertLess(preload_pos, fetch_pos)
-
-        fn_start = script_text.index("preload_ssh_key() {")
-        fn_end = script_text.index("\n}\n", fn_start) + 2
-        fn_body = script_text[fn_start:fn_end]
+        # Verify load_github_key runs once unconditionally before Preflight (including --dry-run)
+        load_pos = script_text.index("\nload_github_key\n")
+        preflight_pos = script_text.index('\nstep "Preflight"\n')
+        self.assertLess(load_pos, preflight_pos)
 
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
-            ssh_dir = home / ".ssh"
-            ssh_dir.mkdir(parents=True, exist_ok=True)
-            (ssh_dir / "id_ed25519").write_text("DUMMY PRIVATE KEY\n", encoding="utf-8")
-            (ssh_dir / "id_ed25519.pub").write_text("ssh-ed25519 AAAATEST test@host\n", encoding="utf-8")
+            key_path = home / "test_ed25519"
+            pub_path = home / "test_ed25519.pub"
+            key_path.write_text("DUMMY PRIVATE KEY\n", encoding="utf-8")
+            pub_path.write_text("ssh-ed25519 AAAATEST test@host\n", encoding="utf-8")
 
             stub_bin = home / "stub-bin"
             stub_bin.mkdir(parents=True, exist_ok=True)
             calls_log = home / "ssh-add-calls.jsonl"
+            keygen_log = home / "ssh-keygen-calls.jsonl"
 
             ssh_keygen_stub = stub_bin / "ssh-keygen"
             ssh_keygen_stub.write_text(
-                "#!/bin/sh\n"
-                "echo '256 SHA256:TESTKEYFP test@host (ED25519)'\n",
+                "#!/usr/bin/python3\n"
+                "import json, pathlib, sys\n"
+                f"log = pathlib.Path({str(keygen_log)!r})\n"
+                "with log.open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "print('256 SHA256:TESTKEYFP test@host (ED25519)')\n",
                 encoding="utf-8",
             )
             ssh_keygen_stub.chmod(0o755)
@@ -1079,51 +1090,115 @@ class TestOmatube(unittest.TestCase):
                 "    if out:\n"
                 "        print(out)\n"
                 "    raise SystemExit(int(os.environ.get('STUB_AGENT_RC', '0')))\n"
-                "raise SystemExit(0)\n",
+                "raise SystemExit(int(os.environ.get('STUB_ADD_RC', '0')))\n",
                 encoding="utf-8",
             )
             ssh_add_stub.chmod(0o755)
 
-            def run_preload(agent_rc: int, agent_out: str = ""):
-                if calls_log.exists():
-                    calls_log.unlink()
+            def run_load(
+                *,
+                sock: str = "/tmp/fake-agent.sock",
+                agent_rc: int = 0,
+                agent_out: str = "",
+                add_rc: int = 0,
+                key_override: str | None = None,
+                existing_git_ssh: str | None = None,
+            ):
+                for p in (calls_log, keygen_log):
+                    if p.exists():
+                        p.unlink()
                 env = os.environ.copy()
                 env["HOME"] = tmp
                 env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+                if sock:
+                    env["SSH_AUTH_SOCK"] = sock
+                else:
+                    env.pop("SSH_AUTH_SOCK", None)
                 env["STUB_AGENT_RC"] = str(agent_rc)
                 env["STUB_AGENT_OUT"] = agent_out
+                env["STUB_ADD_RC"] = str(add_rc)
+                env["OMATUBE_RELEASE_SSH_KEY"] = key_override or str(key_path)
+                if existing_git_ssh is not None:
+                    env["GIT_SSH_COMMAND"] = existing_git_ssh
+                else:
+                    env.pop("GIT_SSH_COMMAND", None)
+
                 cmd = (
                     "set -euo pipefail\n"
-                    'die() { echo "DIE: $*" >&2; exit 1; }\n'
-                    + fn_body
-                    + "\npreload_ssh_key\n"
+                    f"source {shlex.quote(str(RELEASE_SCRIPT))}\n"
+                    "load_github_key\n"
+                    'printf "GIT_SSH=%s\\n" "${GIT_SSH_COMMAND:-}"\n'
                 )
                 res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, env=env, check=True)
-                calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
-                return res.stdout, calls
+                lines = res.stdout.splitlines()
+                git_ssh = lines[-1].split("GIT_SSH=", 1)[1] if lines and lines[-1].startswith("GIT_SSH=") else ""
+                stdout = "\n".join(lines[:-1])
+                calls = (
+                    [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+                    if calls_log.exists()
+                    else []
+                )
+                kg_calls = (
+                    [json.loads(line) for line in keygen_log.read_text(encoding="utf-8").splitlines()]
+                    if keygen_log.exists()
+                    else []
+                )
+                return stdout, git_ssh, calls, kg_calls
 
-            expected_key = str(ssh_dir / "id_ed25519")
+            # 1. Empty SSH_AUTH_SOCK -> silent return, no ssh-add calls, no GIT_SSH_COMMAND
+            stdout, git_ssh, calls, _ = run_load(sock="")
+            self.assertEqual(stdout, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(git_ssh, "")
 
-            # 1. Agent reachable, empty (exit 1) -> runs ssh-add -t 2m <key>
-            _, calls = run_preload(1)
-            self.assertEqual(calls, [["-l"], ["-t", "2m", expected_key]])
-
-            # 2. Agent reachable, key already loaded (exit 0 + matching fp) -> skips ssh-add -t 2m
-            _, calls = run_preload(0, "256 SHA256:TESTKEYFP other-comment (ED25519)")
+            # 2. ssh-add -l exits 2 (agent unreachable) -> silent return, no add, no GIT_SSH_COMMAND
+            stdout, git_ssh, calls, _ = run_load(agent_rc=2)
+            self.assertEqual(stdout, "")
             self.assertEqual(calls, [["-l"]])
+            self.assertEqual(git_ssh, "")
 
-            # 3. Agent reachable, different key loaded -> runs ssh-add -t 2m <key>
-            _, calls = run_preload(0, "256 SHA256:OTHERFP other@host (ED25519)")
-            self.assertEqual(calls, [["-l"], ["-t", "2m", expected_key]])
-
-            # 4. No agent reachable (exit 2) -> prints notice, returns 0, skips ssh-add -t 2m
-            stdout, calls = run_preload(2)
+            # 3. Missing key file -> prints note, skips add, no GIT_SSH_COMMAND
+            stdout, git_ssh, calls, _ = run_load(agent_rc=1, key_override=str(home / "missing_key"))
+            self.assertIn("ssh key not found", stdout)
             self.assertEqual(calls, [["-l"]])
-            self.assertIn("No ssh-agent reachable", stdout)
+            self.assertEqual(git_ssh, "")
+
+            # 4. Agent reachable, empty (exit 1) -> adds for 10m and exports GIT_SSH_COMMAND
+            stdout, git_ssh, calls, kg_calls = run_load(agent_rc=1)
+            self.assertEqual(calls, [["-l"], ["-l"], ["-t", "10m", str(key_path)]])
+            self.assertEqual(kg_calls, [["-lf", str(pub_path)]])
+            self.assertEqual(git_ssh, "ssh -o IdentityAgent=/tmp/fake-agent.sock")
+
+            # 5. Key already loaded -> prints "already in the ssh-agent", skips add, exports GIT_SSH_COMMAND
+            stdout, git_ssh, calls, _ = run_load(agent_rc=0, agent_out="256 SHA256:TESTKEYFP other (ED25519)")
+            self.assertIn("already in the ssh-agent", stdout)
+            self.assertEqual(calls, [["-l"], ["-l"]])
+            self.assertEqual(git_ssh, "ssh -o IdentityAgent=/tmp/fake-agent.sock")
+
+            # 6. Preserves caller's existing GIT_SSH_COMMAND
+            _, git_ssh, _, _ = run_load(
+                agent_rc=0,
+                agent_out="256 SHA256:TESTKEYFP other (ED25519)",
+                existing_git_ssh="ssh -i /custom/key",
+            )
+            self.assertEqual(git_ssh, "ssh -i /custom/key")
+
+            # 7. Failed ssh-add prints note, continues (exit 0), does not export GIT_SSH_COMMAND
+            stdout, git_ssh, calls, _ = run_load(agent_rc=1, add_rc=1)
+            self.assertIn("failed", stdout)
+            self.assertEqual(calls, [["-l"], ["-l"], ["-t", "10m", str(key_path)]])
+            self.assertEqual(git_ssh, "")
+
+            # 8. Missing .pub file -> never calls ssh-keygen on private key, runs ssh-add -t 10m
+            pub_path.unlink()
+            stdout, git_ssh, calls, kg_calls = run_load(agent_rc=1)
+            self.assertEqual(kg_calls, [])
+            self.assertEqual(calls, [["-l"], ["-t", "10m", str(key_path)]])
+            self.assertEqual(git_ssh, "ssh -o IdentityAgent=/tmp/fake-agent.sock")
 
     def test_x_url_canonicalization_cookies_and_resume(self):
         norm = self.mod.normalize_url
-        cases = [
+        resumable_cases = [
             (
                 "https://x.com/MattWalshBlog/status/2130674609909616844/video/1",
                 ("https://x.com/mattwalshblog/status/2130674609909616844", None),
@@ -1156,12 +1231,32 @@ class TestOmatube(unittest.TestCase):
                 "https://x.com/i/broadcasts/1OyKAWmXYZ?s=20",
                 ("https://x.com/i/broadcasts/1OyKAWmXYZ", None),
             ),
+            # Non-ASCII superscript digit in /video/ must not raise ValueError
+            (
+                "https://x.com/User/status/1234567890/video/²",
+                ("https://x.com/user/status/1234567890", None),
+            ),
         ]
-        for raw, expected in cases:
+        for raw, expected in resumable_cases:
             with self.subTest(raw=raw):
                 self.assertEqual(norm(raw), expected)
                 self.assertTrue(self.mod.is_x_url(expected[0]))
                 self.assertTrue(self.mod.is_resumable_url(expected[0]))
+
+        # Spaces strip tracking params but are not saved as resumable; non-video X URLs and non-ASCII IDs are not resumable
+        self.assertEqual(
+            norm("https://x.com/i/spaces/1abcXYZ?s=20&t=foo"),
+            ("https://x.com/i/spaces/1abcXYZ", None),
+        )
+        for non_resumable in (
+            "https://x.com/home",
+            "https://x.com/MattWalshBlog",
+            "https://x.com/i/spaces/1abcXYZ",
+            "https://x.com/User/status/١٢٣",
+        ):
+            with self.subTest(non_resumable=non_resumable):
+                canon, _ = norm(non_resumable)
+                self.assertFalse(self.mod.is_resumable_url(canon))
 
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
@@ -1176,23 +1271,15 @@ class TestOmatube(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # X URL gets canonicalized + browser cookies, never YouTube player_client
-            res_x = subprocess.run(
+            # Default x_cookies = false omits cookies on X URLs while keeping YouTube cookies enabled
+            res_x_default = subprocess.run(
                 [str(OMATUBE_BIN), "--dry-run", "https://x.com/MattWalshBlog/status/2130674609909616844/video/1?s=20"],
                 capture_output=True, text=True, env=env, check=True,
             )
-            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_x.stdout)
-            self.assertNotIn("extractor-args=youtube:player_client=", res_x.stdout)
-            self.assertIn("https://x.com/mattwalshblog/status/2130674609909616844", res_x.stdout)
-            self.assertNotIn("?s=20", res_x.stdout)
-
-            # x_cookies = false omits cookies on X URLs while keeping YouTube cookies enabled
-            cfg_file.write_text('[playback]\nuse_cookies = true\nx_cookies = false\nbrowser = "chrome"\n', encoding="utf-8")
-            res_nocookies = subprocess.run(
-                [str(OMATUBE_BIN), "--dry-run", "https://x.com/MattWalshBlog/status/2130674609909616844/video/1"],
-                capture_output=True, text=True, env=env, check=True,
-            )
-            self.assertNotIn("cookies-from-browser", res_nocookies.stdout)
+            self.assertNotIn("cookies-from-browser", res_x_default.stdout)
+            self.assertNotIn("extractor-args=youtube:player_client=", res_x_default.stdout)
+            self.assertIn("https://x.com/mattwalshblog/status/2130674609909616844", res_x_default.stdout)
+            self.assertNotIn("?s=20", res_x_default.stdout)
 
             res_yt_still_on = subprocess.run(
                 [str(OMATUBE_BIN), "--dry-run", "https://youtu.be/UIcS6PxnDnQ"],
@@ -1200,16 +1287,19 @@ class TestOmatube(unittest.TestCase):
             )
             self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_yt_still_on.stdout)
 
-            # use_cookies = false with x_cookies = true still passes cookies on X URLs
-            cfg_file.write_text('[playback]\nuse_cookies = false\nx_cookies = true\nbrowser = "chrome"\n', encoding="utf-8")
-            res_x_only = subprocess.run(
+            # x_cookies = true enables cookies on X URLs (even if use_cookies = false), never YouTube player_client
+            cfg_file.write_text(
+                '[playback]\nuse_cookies = false\nx_cookies = true\nbrowser = "chrome"\nplayer_client = "visionos"\n',
+                encoding="utf-8",
+            )
+            res_x_cookies = subprocess.run(
                 [str(OMATUBE_BIN), "--dry-run", "https://x.com/MattWalshBlog/status/2130674609909616844/video/1"],
                 capture_output=True, text=True, env=env, check=True,
             )
-            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_x_only.stdout)
+            self.assertIn("--ytdl-raw-options-append=cookies-from-browser=chrome+gnomekeyring", res_x_cookies.stdout)
+            self.assertNotIn("extractor-args=youtube:player_client=", res_x_cookies.stdout)
 
-            # --resume-last works for saved X URLs
-            cfg_file.write_text('[playback]\nuse_cookies = true\nbrowser = "chrome"\n', encoding="utf-8")
+            # --resume-last works for saved X URLs (respecting x_cookies)
             state_dir = home / ".local/state/mpv"
             state_dir.mkdir(parents=True, exist_ok=True)
             (state_dir / "last-youtube-url").write_text(

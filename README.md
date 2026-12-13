@@ -36,6 +36,7 @@ Or run setup from a local checkout:
 ## Configuration (`~/.config/omatube/config.toml`)
 
 - `[playback]` settings (`audio`, `pause_existing`, `notifications`, `use_cookies`, `x_cookies`, `sync_youtube`, `browser`, `keyring`, `player_client`) take effect immediately on the next launch.
+- `x_cookies` defaults to `false` so public X videos play as a guest without sending cookies. Set `x_cookies = true` if you want to play age-gated, NSFW, or login-only X posts (when enabled, your browser's cookies are sent to X via `yt-dlp`).
 - `[window]` and `[bindings]` settings take effect after re-running `omatube setup`.
 
 ## Uninstalling

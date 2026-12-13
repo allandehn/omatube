@@ -9,13 +9,84 @@
 # Release notes: NOTES_FILE, else $NOTES (text). A real run with neither dies at
 # once; no editor is ever opened (a dry run uses placeholder notes).
 #
-# --dry-run is side-effect-free: no GPG signing, no passphrase prompt, no
-# tagging, pushing, uploading, or publishing. It runs preflight, tests,
-# unsigned makepkg + check(), and unsigned repo-add inside /tmp.
+# --dry-run does not sign, tag, push, upload, or publish: it runs preflight,
+# tests, unsigned makepkg + check(), and unsigned repo-add inside /tmp. The one
+# exception, in every mode: if an ssh-agent is reachable and ~/.ssh/id_ed25519
+# is not loaded in it, the key is added to that local agent for 10 minutes (see
+# load_github_key).
+#
+# OMATUBE_RELEASE_SSH_KEY overrides the SSH key that load_github_key loads
+# (default ~/.ssh/id_ed25519). It is test-only; leave it unset for real runs.
 set -euo pipefail
 
 REPO=allandehn/omatube
 KEY=${OMATUBE_SIGN_KEY:-AC6FF13C76D8916CCCF2DA05C3225162B5257DB4}
+
+STEP=startup
+step() { STEP=$*; printf '\n\033[1;36m[%s] ==> %s\033[0m\n' "$(date +%H:%M:%S)" "$*"; }
+die()  { printf '\n\033[1;31m[%s] ERROR (step: %s): %s\033[0m\n' "$(date +%H:%M:%S)" "$STEP" "$*" >&2; exit 1; }
+
+# If an ssh-agent is reachable and ~/.ssh/id_ed25519 is not already loaded,
+# add it for 10 minutes. While it is loaded (added now or already there) and
+# the caller didn't set GIT_SSH_COMMAND, git uses that agent, because
+# ~/.ssh/config may have "IdentityAgent none" for github.com. That config is
+# never edited. Runs once at the start of every mode.
+#
+# The "already loaded" check reads the fingerprint from <key>.pub only.
+# ssh-keygen is never run on the private key, which could prompt for its
+# passphrase. If <key>.pub is missing or unreadable, the check is skipped and
+# ssh-add -t 10m is run anyway (adding a key that is already loaded is fine).
+#
+# Never fatal: no agent, a missing key, or a failed ssh-add only prints a
+# short note (or returns silently if no agent is reachable) and continues.
+# ssh-add is not run inside a command substitution so its prompt stays visible.
+load_github_key() {
+  [[ -n ${SSH_AUTH_SOCK:-} ]] || return 0
+  local rc=0
+  ssh-add -l </dev/null >/dev/null 2>&1 || rc=$?
+  (( rc == 2 )) && return 0
+
+  # OMATUBE_RELEASE_SSH_KEY is for tests only.
+  local key=${OMATUBE_RELEASE_SSH_KEY:-$HOME/.ssh/id_ed25519}
+  local pub=$key.pub
+  if [[ ! -f $key ]]; then
+    echo "ssh key not found: $key (skipping ssh-agent load)"
+    return 0
+  fi
+  # .pub only: never ssh-keygen on the private key (could prompt on /dev/tty).
+  local want=""
+  if [[ -r $pub ]]; then
+    want=$(ssh-keygen -lf "$pub" 2>/dev/null | awk 'NR == 1 { print $2 }') || want=""
+  fi
+
+  local loaded=0 list=""
+  if [[ -n $want ]]; then
+    list=$(ssh-add -l </dev/null 2>/dev/null) || true
+    if printf '%s\n' "$list" | awk '{ print $2 }' | grep -qxF -- "$want"; then
+      loaded=1
+    fi
+  fi
+  if (( loaded )); then
+    echo "ssh key $key is already in the ssh-agent"
+  else
+    echo "Adding $key to the ssh-agent for 10 minutes..."
+    rc=0
+    ssh-add -t 10m "$key" || rc=$?
+    if (( rc != 0 )); then
+      echo "ssh-add -t 10m $key failed (exit $rc); continuing without loading it"
+      return 0
+    fi
+  fi
+  if [[ -z ${GIT_SSH_COMMAND:-} ]]; then
+    export GIT_SSH_COMMAND="ssh -o IdentityAgent=$SSH_AUTH_SOCK"
+  fi
+}
+
+# Lets tests source this file for load_github_key without running a release.
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+  return 0
+fi
+
 DRY=0
 [[ ${1:-} == --dry-run ]] && { DRY=1; shift; }
 VER=${1:-}; NOTES_FILE=${2:-}
@@ -23,9 +94,6 @@ VER=${1:-}; NOTES_FILE=${2:-}
 export GIT_EDITOR=false EDITOR=false VISUAL=false GH_PROMPT_DISABLED=1
 command -v timeout >/dev/null || { echo "missing tool: timeout (coreutils)" >&2; exit 1; }
 SCALE=${OMATUBE_TIMEOUT_SCALE:-1}
-STEP=startup
-step() { STEP=$*; printf '\n\033[1;36m[%s] ==> %s\033[0m\n' "$(date +%H:%M:%S)" "$*"; }
-die()  { printf '\n\033[1;31m[%s] ERROR (step: %s): %s\033[0m\n' "$(date +%H:%M:%S)" "$STEP" "$*" >&2; exit 1; }
 trap 'die "failed at line $LINENO: $BASH_COMMAND"' ERR
 
 t() {
@@ -47,41 +115,9 @@ t_tty() {
   return $rc
 }
 
-# Load the SSH key into ssh-agent once for 2m so git fetch/ls-remote/push do not
-# prompt repeatedly. Leaves the terminal attached so ssh-add's prompt is visible.
-preload_ssh_key() {
-  local ssh_key="$HOME/.ssh/id_ed25519"
-  local ssh_pub="$ssh_key.pub"
-  local agent_out="" agent_rc=0 key_fp=""
-
-  if ! command -v ssh-add >/dev/null || ! command -v ssh-keygen >/dev/null; then
-    echo "ssh-add/ssh-keygen not found; continuing without preloading SSH key."
-    return 0
-  fi
-
-  agent_out=$(ssh-add -l 2>/dev/null) || agent_rc=$?
-  if (( agent_rc != 0 && agent_rc != 1 )); then
-    echo "No ssh-agent reachable; continuing without preloading SSH key."
-    return 0
-  fi
-
-  if [[ ! -f $ssh_key || ! -f $ssh_pub ]]; then
-    echo "SSH key $ssh_key not found; continuing without preloading SSH key."
-    return 0
-  fi
-
-  key_fp=$(ssh-keygen -lf "$ssh_pub" 2>/dev/null | awk '{print $2}') || key_fp=""
-  if [[ -n $key_fp ]] && (( agent_rc == 0 )) && grep -Fq -- "$key_fp" <<<"$agent_out"; then
-    echo "SSH key $ssh_key already loaded in ssh-agent."
-    return 0
-  fi
-
-  echo "Loading $ssh_key into ssh-agent for 2m..."
-  ssh-add -t 2m "$ssh_key" || die "ssh-add failed for $ssh_key"
-}
-
 [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: $0 [--dry-run] X.Y.Z [NOTES_FILE]"
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+load_github_key
 PKG=omatube-$VER-1-any.pkg.tar.zst
 WORK=$(mktemp -d /tmp/omatube-rel.XXXX)
 cleanup() { rm -rf "$WORK"; }
@@ -110,7 +146,6 @@ if (( ! DRY )); then
   t 300 gpg -u "$KEY" --clearsign >/dev/null 2>&1 \
     || die "test signature with $KEY failed (passphrase dialog cancelled or wrong passphrase?)"
   TIMEOUT_HINT=
-  preload_ssh_key
   echo "Checking origin/main and remote tags (SSH passphrase prompt may appear)..."
   t_tty 120 git fetch -q origin main
   [[ $(git rev-parse HEAD) == $(git rev-parse origin/main) ]] \
