@@ -276,7 +276,11 @@ class TestOmatube(unittest.TestCase):
             self.assertIn("SUPER + ALT + Y", bindings_conf.read_text(encoding="utf-8"))
 
             # Remove strips blocks cleanly while preserving user lines and config.toml
-            subprocess.run([str(OMATUBE_BIN), "remove", "--no-reload"], env=env, check=True, capture_output=True)
+            res_rm = subprocess.run(
+                [str(OMATUBE_BIN), "remove", "--no-reload"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+            self.assertIn("omatube-history.json", res_rm.stdout)
             self.assertFalse(lua_link.exists())
             self.assertFalse(icon_link.exists())
             self.assertTrue(cfg_file.exists())
@@ -1398,8 +1402,7 @@ class TestOmatube(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
-            stub_bin = home / "stub-bin"
-            stub_bin.mkdir(parents=True, exist_ok=True)
+            stub_bin, notify_log = make_notify_stub(home)
             select_log = home / "select-stdin.txt"
 
             env = os.environ.copy()
@@ -1566,32 +1569,307 @@ class TestOmatube(unittest.TestCase):
             self.assertIn(x_url, res_single_resume.stdout)
             self.assertNotIn("--start=", res_single_resume.stdout)
 
-            # 6. Remove entries via "Remove from history…" row (keeps watch_later progress intact!)
-            (state_dir / "omatube-history.json").write_text(json.dumps(history), encoding="utf-8")
-            (state_dir / "last-youtube-url").write_text(yt_url + "\n", encoding="utf-8")
+            # 6. --dry-run NEVER writes on "Remove from history…" or --history-remove
+            hist_file = state_dir / "omatube-history.json"
+            last_file = state_dir / "last-youtube-url"
+            orig_hist_text = json.dumps(history)
+            hist_file.write_text(orig_hist_text, encoding="utf-8")
+            last_file.write_text(yt_url + "\n", encoding="utf-8")
             env["PICK_INDEX"] = "3"  # last row = "Remove from history…"
-            env["PICK_MULTI"] = "0,1"  # remove yt_url and x_url
-            res_remove = subprocess.run(
+            env["PICK_MULTI"] = "0,1"  # select yt_url and x_url
+            res_remove_dry = subprocess.run(
                 [str(OMATUBE_BIN), "--history", "--dry-run"],
                 capture_output=True, text=True, env=env, check=True,
             )
-            self.assertIn("Removed 2 items from history", res_remove.stdout)
-            remaining = json.loads((state_dir / "omatube-history.json").read_text(encoding="utf-8"))
-            self.assertEqual([e["url"] for e in remaining], [watched_url])
-            # last-youtube-url updated to remaining entry; watch_later for removed x_url untouched!
-            self.assertEqual((state_dir / "last-youtube-url").read_text(encoding="utf-8").strip(), watched_url)
-            self.assertTrue((wl_dir / x_digest).is_file())
-            self.assertIn("start=1458.0", (wl_dir / x_digest).read_text(encoding="utf-8"))
+            self.assertIn("DRY RUN: would remove 2 items from history", res_remove_dry.stdout)
+            self.assertIn(yt_url, res_remove_dry.stdout)
+            self.assertIn(x_url, res_remove_dry.stdout)
+            self.assertEqual(hist_file.read_text(encoding="utf-8"), orig_hist_text)
+            self.assertEqual(last_file.read_text(encoding="utf-8").strip(), yt_url)
+            self.assertEqual(read_notify_calls(notify_log), [])
 
-            # 7. --history-remove removes last remaining entry and clears stale last-youtube-url
-            env["PICK_MULTI"] = "0"
-            res_remove_last = subprocess.run(
+            res_remove_cli_dry = subprocess.run(
                 [str(OMATUBE_BIN), "--history-remove", "--dry-run"],
                 capture_output=True, text=True, env=env, check=True,
             )
+            self.assertIn("DRY RUN: would remove 2 items from history", res_remove_cli_dry.stdout)
+            self.assertEqual(hist_file.read_text(encoding="utf-8"), orig_hist_text)
+            self.assertEqual(last_file.read_text(encoding="utf-8").strip(), yt_url)
+
+            # 7. Real (non-dry-run) removal via "Remove from history…" keeps watch_later intact
+            res_remove = subprocess.run(
+                [str(OMATUBE_BIN), "--history"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("Removed 2 items from history", res_remove.stdout)
+            remaining = json.loads(hist_file.read_text(encoding="utf-8"))
+            self.assertEqual([e["url"] for e in remaining], [watched_url])
+            # last-youtube-url updated to remaining entry; watch_later for removed x_url untouched!
+            self.assertEqual(last_file.read_text(encoding="utf-8").strip(), watched_url)
+            self.assertTrue((wl_dir / x_digest).is_file())
+            self.assertIn("start=1458.0", (wl_dir / x_digest).read_text(encoding="utf-8"))
+
+            # 8. Real --history-remove removes last remaining entry and clears stale last-youtube-url
+            env["PICK_MULTI"] = "0"
+            res_remove_last = subprocess.run(
+                [str(OMATUBE_BIN), "--history-remove"],
+                capture_output=True, text=True, env=env, check=True,
+            )
             self.assertIn("Removed 1 item from history", res_remove_last.stdout)
-            self.assertEqual(json.loads((state_dir / "omatube-history.json").read_text(encoding="utf-8")), [])
-            self.assertFalse((state_dir / "last-youtube-url").exists())
+            self.assertEqual(json.loads(hist_file.read_text(encoding="utf-8")), [])
+            self.assertFalse(last_file.exists())
+            self.assertTrue((wl_dir / x_digest).is_file())
+
+    def test_history_clear_and_limit_controls(self):
+        yt1 = "https://www.youtube.com/watch?v=UIcS6PxnDnQ"
+        yt2 = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        x1 = "https://x.com/mattwalshblog/status/2130674609909616844"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            stub_bin, notify_log = make_notify_stub(home)
+            state_dir = home / ".local/state/mpv"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            wl_dir = state_dir / "watch_later"
+            wl_dir.mkdir(parents=True, exist_ok=True)
+            cfg_file = home / ".config/omatube/config.toml"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+            now = int(time.time())
+            entries = [
+                {"url": yt1, "title": "First Video", "pos": 100.0, "duration": 600.0, "finished": False, "played_at": now - 60, "source": "youtube"},
+                {"url": x1, "title": "Second Post", "pos": 200.0, "duration": 600.0, "finished": False, "played_at": now - 120, "source": "x"},
+                {"url": yt2, "title": "Third Video", "pos": 300.0, "duration": 600.0, "finished": False, "played_at": now - 180, "source": "youtube"},
+            ]
+            hist_file = state_dir / "omatube-history.json"
+            last_file = state_dir / "last-youtube-url"
+            wl_digest = hashlib.md5(yt1.encode("utf-8")).hexdigest().upper()
+            wl_file = wl_dir / wl_digest
+            hist_file.write_text(json.dumps(entries), encoding="utf-8")
+            last_file.write_text(yt2 + "\n", encoding="utf-8")
+            wl_file.write_text("start=100.0\n", encoding="utf-8")
+
+            # 1. history_limit is applied on read (2 of 3 entries shown)
+            cfg_file.write_text("[playback]\nhistory_limit = 2\n", encoding="utf-8")
+            res_lim = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--print"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("First Video", res_lim.stdout)
+            self.assertIn("Second Post", res_lim.stdout)
+            self.assertNotIn("Third Video", res_lim.stdout)
+
+            # 2. history_limit = 0 hides existing list; --resume-last falls back to last-youtube-url
+            cfg_file.write_text("[playback]\nhistory_limit = 0\n", encoding="utf-8")
+            res_zero_hist = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--print"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("IGNORED: Playback history is disabled", res_zero_hist.stdout)
+            self.assertNotIn("First Video", res_zero_hist.stdout)
+
+            res_zero_rm = subprocess.run(
+                [str(OMATUBE_BIN), "--history-remove", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("IGNORED: Playback history is disabled", res_zero_rm.stdout)
+
+            res_zero_resume = subprocess.run(
+                [str(OMATUBE_BIN), "--resume-last", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(yt2, res_zero_resume.stdout)
+            self.assertNotIn(yt1, res_zero_resume.stdout)
+
+            # 3. --history-clear --dry-run reports what would be cleared and does NOT delete anything
+            res_clear_dry = subprocess.run(
+                [str(OMATUBE_BIN), "--history-clear", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("DRY RUN: would clear 3 items from history", res_clear_dry.stdout)
+            self.assertTrue(hist_file.is_file())
+            self.assertTrue(last_file.is_file())
+            self.assertTrue(wl_file.is_file())
+            self.assertEqual(read_notify_calls(notify_log), [])
+
+            # 4. --history-clear works even with history_limit = 0 and keeps watch_later untouched
+            res_clear = subprocess.run(
+                [str(OMATUBE_BIN), "--history-clear"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("Cleared 3 items from history", res_clear.stdout)
+            self.assertFalse(hist_file.exists())
+            self.assertFalse(last_file.exists())
+            self.assertTrue(wl_file.is_file())
+            self.assertEqual(wl_file.read_text(encoding="utf-8"), "start=100.0\n")
+
+            # 5. --history-clear when already empty exits cleanly
+            res_clear_empty = subprocess.run(
+                [str(OMATUBE_BIN), "--history-clear"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn("No playback history to clear", res_clear_empty.stdout)
+
+    def test_history_hostile_titles_corrupt_json_and_url_safety(self):
+        yt_valid = "https://www.youtube.com/watch?v=UIcS6PxnDnQ"
+        yt_valid2 = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+        # 1. URL validation rejects non-http(s), whitespace, non-YT/X hosts, and comma injection
+        self.assertEqual(self.mod.validate_history_url("https://youtu.be/UIcS6PxnDnQ"), yt_valid)
+        for bad_url in (
+            "file:///etc/passwd",
+            "https://evil.example.com/watch?v=UIcS6PxnDnQ",
+            "https://www.youtube.com@evil.example.com/watch?v=UIcS6PxnDnQ",
+            "https://www.youtube.com/watch?v=UIcS6PxnDnQ --script=/tmp/evil.lua",
+            "https://x.com/user,omatube-notifications=no/status/1234567890",
+            "https://www.youtube.com/watch?v=UIcS6PxnDnQ,evil=1",
+            "javascript:alert(1)",
+        ):
+            with self.subTest(bad_url=bad_url):
+                self.assertIsNone(self.mod.validate_history_url(bad_url))
+                self.assertFalse(self.mod.is_resumable_url(bad_url))
+
+        # 2. Title sanitization strips ANSI CSI/OSC and C0/DEL/C1 control characters
+        hostile = "\x1b[31mRed\x1b[0m \x1b]0;spoof\x07Title\x00\x07\x1f\t\nLine\x7f\x85\x9b32mClean"
+        self.assertEqual(self.mod.sanitize_title(hostile), "Red Title LineClean")
+        self.assertEqual(self.mod.sanitize_title("\x1b[31m\x00\x07\x1b[0m", fallback="Fallback"), "Fallback")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            stub_bin, _ = make_notify_stub(home)
+            state_dir = home / ".local/state/mpv"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            hist_file = state_dir / "omatube-history.json"
+            select_log = home / "select-stdin.txt"
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+            # 3. Comma-bearing X/YT URL on CLI never gets emitted into omatube-history_url=
+            res_comma = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://x.com/user,omatube-notifications=no/status/1234567890"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("omatube-history_url=", res_comma.stdout)
+
+            # 4. Corrupt JSON and non-list JSON degrade cleanly without crashing
+            for corrupt in ("{not valid json", '{"url": "https://www.youtube.com/watch?v=UIcS6PxnDnQ"}', "12345"):
+                hist_file.write_text(corrupt, encoding="utf-8")
+                res_corrupt = subprocess.run(
+                    [str(OMATUBE_BIN), "--history", "--print"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                self.assertIn("IGNORED: No playback history found", res_corrupt.stdout)
+
+            # 5. Mixed bad/good entries + video literally titled "Remove from history…"
+            now = int(time.time())
+            mixed = [
+                "not-a-dict",
+                {"url": "file:///etc/passwd", "title": "Local File"},
+                {"url": "https://evil.example/video", "title": "Evil Host"},
+                {"url": f"{yt_valid} --script=/tmp/evil.lua", "title": "Whitespace Injection"},
+                {"url": "https://x.com/a,b=1/status/99999", "title": "Comma Injection"},
+                {
+                    "url": yt_valid,
+                    "title": "\x1b[31mRemove from history…\x1b[0m",
+                    "pos": 0.0,
+                    "duration": 600.0,
+                    "finished": False,
+                    "played_at": now - 60,
+                    "source": "youtube",
+                },
+                {
+                    "url": yt_valid2,
+                    "title": "\x1b]0;Window\x07Normal\x00\x07\nVideo\x1b[0m",
+                    "pos": 0.0,
+                    "duration": 300.0,
+                    "finished": False,
+                    "played_at": now - 120,
+                    "source": "youtube",
+                },
+            ]
+            hist_file.write_text(json.dumps(mixed), encoding="utf-8")
+
+            res_mixed = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--print"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertNotIn("Local File", res_mixed.stdout)
+            self.assertNotIn("Evil Host", res_mixed.stdout)
+            self.assertNotIn("Whitespace Injection", res_mixed.stdout)
+            self.assertNotIn("Comma Injection", res_mixed.stdout)
+            self.assertNotIn("\x1b", res_mixed.stdout)
+            self.assertNotIn("\x00", res_mixed.stdout)
+            self.assertIn("Remove from history… (UIcS6PxnDnQ)", res_mixed.stdout)
+            self.assertIn("Normal Video", res_mixed.stdout)
+
+            # Picking the video titled "Remove from history…" launches it rather than triggering removal
+            menu_stub = stub_bin / "omarchy-menu-select"
+            menu_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import os, pathlib, sys\n"
+                "data = sys.stdin.read()\n"
+                f"pathlib.Path({str(select_log)!r}).write_text(data, encoding='utf-8')\n"
+                "lines = data.splitlines()\n"
+                "idx = int(os.environ.get('PICK_INDEX', '-1'))\n"
+                "if idx < 0:\n"
+                "    raise SystemExit(1)\n"
+                "parts = lines[idx].split('\\t')\n"
+                "print(f'{parts[1]}\\t{parts[2]}')\n",
+                encoding="utf-8",
+            )
+            menu_stub.chmod(0o755)
+
+            env["PICK_INDEX"] = "0"  # row 0 = video titled "Remove from history…"
+            res_pick_spoof = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--dry-run"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            self.assertIn(yt_valid, res_pick_spoof.stdout)
+            self.assertNotIn("would remove", res_pick_spoof.stdout)
+            piped_lines = select_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(piped_lines), 3)  # 2 valid videos + 1 real action row
+            self.assertEqual(piped_lines[2].split("\t")[1], self.mod.HISTORY_REMOVE_LABEL)
+            self.assertNotEqual(piped_lines[0].split("\t")[1], self.mod.HISTORY_REMOVE_LABEL)
+
+            # 6. Lua sanitize_title strips ANSI/control chars when mpv writes history
+            if shutil.which("mpv") and shutil.which("ffmpeg"):
+                vid = home / "hostile.mkv"
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=black:s=16x16:r=1:d=20",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", str(vid),
+                    ],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                )
+                quit_lua = home / "quit_soon.lua"
+                quit_lua.write_text(
+                    'mp.register_event("playback-restart", function() mp.add_timeout(0.05, function() mp.command("quit") end) end)\n',
+                    encoding="utf-8",
+                )
+                hist_file.unlink()
+                subprocess.run(
+                    [
+                        "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+                        f"--script={LUA_SCRIPT}", f"--script={quit_lua}",
+                        "--script-opts-append=omatube-active=yes",
+                        "--script-opts-append=omatube-notifications=no",
+                        "--script-opts-append=omatube-history_limit=5",
+                        f"--script-opts-append=omatube-history_url={yt_valid}",
+                        "--force-media-title=\x1b[31mHostile\x1b[0m\t\x07\x1fTitle\x1b]0;x\x07",
+                        str(vid),
+                    ],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+                recorded = json.loads(hist_file.read_text(encoding="utf-8"))
+                self.assertEqual(recorded[0]["title"], "Hostile Title")
 
 
 if __name__ == "__main__":

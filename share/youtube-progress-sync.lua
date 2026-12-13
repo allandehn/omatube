@@ -282,6 +282,24 @@ local function reset_state()
     state.log_lines = {}
 end
 
+local function sanitize_title(raw, fallback)
+    local s = type(raw) == "string" and raw or ""
+    s = s:gsub("\27%][^\7\27]*\27\\", "")
+    s = s:gsub("\27%][^\7\27]*\7", "")
+    s = s:gsub("\27[PX^_][^\27]*\27\\", "")
+    s = s:gsub("\27%[[0-?]*[ -/]*[@-~]", "")
+    s = s:gsub("\194\155[0-?]*[ -/]*[@-~]", "")
+    s = s:gsub("\27[@-_]", "")
+    s = s:gsub("[\9\10\11\12\13]+", " ")
+    s = s:gsub("%c+", "")
+    s = s:gsub("\194[\128-\159]", "")
+    s = s:gsub("  +", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if s == "" then
+        return fallback or ""
+    end
+    return s
+end
+
 local function history_source_for(url)
     if url:find("^https://www%.youtube%.com/") then
         return "youtube"
@@ -329,11 +347,7 @@ local function record_history(reason)
         finished = true
     end
 
-    local title = (state.title and state.title ~= "") and state.title or state.history_url
-    title = title:gsub("[\r\n\t]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-    if title == "" then
-        title = state.history_url
-    end
+    local title = sanitize_title(state.title, state.history_url)
 
     local updated = {
         {
