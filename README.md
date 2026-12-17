@@ -20,9 +20,10 @@ Install the signed `[omatube]` pacman repository and configure your user environ
 curl -fsSL https://raw.githubusercontent.com/allandehn/omatube/main/install.sh | bash
 ```
 
-Or run setup from a local checkout:
+Or build and run setup from a local checkout (requires Go; see [SPEC.md](SPEC.md) for the upcoming Media Console roadmap):
 
 ```bash
+go build -o bin/omatube ./cmd/omatube
 ./bin/omatube setup
 ```
 

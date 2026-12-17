@@ -4,3 +4,4 @@ packaging/src/
 *.tar.gz
 __pycache__/
 *.pyc
+/bin/omatube

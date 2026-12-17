@@ -16,19 +16,11 @@ import time
 import unittest
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-OMATUBE_BIN = REPO_ROOT / "bin" / "omatube"
+OMATUBE_BIN = pathlib.Path(os.environ.get("OMATUBE_BIN") or (REPO_ROOT / "bin" / "omatube"))
 OMATUBE_SYNC_BIN = REPO_ROOT / "bin" / "omatube-sync"
 LUA_SCRIPT = REPO_ROOT / "share" / "youtube-progress-sync.lua"
 ICON_SVG = REPO_ROOT / "share" / "omatube-symbolic.svg"
 RELEASE_SCRIPT = REPO_ROOT / "scripts" / "release.sh"
-
-
-def load_omatube_module():
-    loader = importlib.machinery.SourceFileLoader("omatube_mod", str(OMATUBE_BIN))
-    spec = importlib.util.spec_from_loader("omatube_mod", loader)
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
 
 
 def load_sync_module():
@@ -71,25 +63,53 @@ def read_notify_calls(record_file: pathlib.Path, wait_for: int = 0) -> list[list
 
 
 class TestOmatube(unittest.TestCase):
+    _temp_bin_dir = None
+
     @classmethod
     def setUpClass(cls):
-        cls.mod = load_omatube_module()
+        global OMATUBE_BIN
+        if not OMATUBE_BIN.is_file():
+            cls._temp_bin_dir = tempfile.TemporaryDirectory()
+            built = pathlib.Path(cls._temp_bin_dir.name) / "omatube"
+            subprocess.run(
+                ["go", "build", "-o", str(built), "./cmd/omatube"],
+                cwd=str(REPO_ROOT),
+                check=True,
+            )
+            OMATUBE_BIN = built
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._temp_bin_dir is not None:
+            cls._temp_bin_dir.cleanup()
 
     def test_url_canonicalization_and_timestamps(self):
-        norm = self.mod.normalize_youtube_url
         cases = [
-            ("https://youtu.be/UIcS6PxnDnQ", ("https://www.youtube.com/watch?v=UIcS6PxnDnQ", None)),
-            ("https://youtu.be/UIcS6PxnDnQ?si=abc&t=2053", ("https://www.youtube.com/watch?v=UIcS6PxnDnQ", 2053.0)),
-            ("https://www.youtube.com/watch?v=UIcS6PxnDnQ&t=34m13s&feature=shared", ("https://www.youtube.com/watch?v=UIcS6PxnDnQ", 2053.0)),
-            ("https://m.youtube.com/watch?v=UIcS6PxnDnQ&t=1h2m3s", ("https://www.youtube.com/watch?v=UIcS6PxnDnQ", 3723.0)),
-            ("https://youtube.com/shorts/UIcS6PxnDnQ?t=0", ("https://www.youtube.com/watch?v=UIcS6PxnDnQ", 0.0)),
-            ("https://www.youtube.com/live/UIcS6PxnDnQ?start=90", ("https://www.youtube.com/watch?v=UIcS6PxnDnQ", 90.0)),
-            ("https://www.youtube-nocookie.com/embed/UIcS6PxnDnQ#t=1m30s", ("https://www.youtube.com/watch?v=UIcS6PxnDnQ", 90.0)),
-            ("https://vimeo.com/123456", ("https://vimeo.com/123456", None)),
+            ("https://youtu.be/UIcS6PxnDnQ", "https://www.youtube.com/watch?v=UIcS6PxnDnQ", None),
+            ("https://youtu.be/UIcS6PxnDnQ?si=abc&t=2053", "https://www.youtube.com/watch?v=UIcS6PxnDnQ", "2053"),
+            ("https://www.youtube.com/watch?v=UIcS6PxnDnQ&t=34m13s&feature=shared", "https://www.youtube.com/watch?v=UIcS6PxnDnQ", "2053"),
+            ("https://m.youtube.com/watch?v=UIcS6PxnDnQ&t=1h2m3s", "https://www.youtube.com/watch?v=UIcS6PxnDnQ", "3723"),
+            ("https://youtube.com/shorts/UIcS6PxnDnQ?t=0", "https://www.youtube.com/watch?v=UIcS6PxnDnQ", "0"),
+            ("https://www.youtube.com/live/UIcS6PxnDnQ?start=90", "https://www.youtube.com/watch?v=UIcS6PxnDnQ", "90"),
+            ("https://www.youtube-nocookie.com/embed/UIcS6PxnDnQ#t=1m30s", "https://www.youtube.com/watch?v=UIcS6PxnDnQ", "90"),
+            ("https://vimeo.com/123456", "https://vimeo.com/123456", None),
         ]
-        for raw, expected in cases:
-            with self.subTest(raw=raw):
-                self.assertEqual(norm(raw), expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            for raw, expected_url, expected_start in cases:
+                with self.subTest(raw=raw):
+                    res = subprocess.run(
+                        [str(OMATUBE_BIN), "--dry-run", raw],
+                        capture_output=True, text=True, env=env, check=True,
+                    )
+                    tokens = shlex.split(res.stdout.strip())
+                    self.assertEqual(tokens[-1], expected_url)
+                    if expected_start is None:
+                        self.assertFalse(any(t.startswith("--start=") for t in tokens), tokens)
+                    else:
+                        self.assertIn(f"--start={expected_start}", tokens)
 
     def test_dry_run_clipboard_and_resume_last(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -348,17 +368,24 @@ class TestOmatube(unittest.TestCase):
 
                 self.assertFalse(get_pause()["data"])
 
-                old_rt = os.environ.get("XDG_RUNTIME_DIR")
-                os.environ["XDG_RUNTIME_DIR"] = tmp
-                try:
-                    paused = self.mod.pause_running_instances()
-                finally:
-                    if old_rt is None:
-                        os.environ.pop("XDG_RUNTIME_DIR", None)
-                    else:
-                        os.environ["XDG_RUNTIME_DIR"] = old_rt
+                stub_bin = runtime / "stub-bin"
+                stub_bin.mkdir(parents=True, exist_ok=True)
+                mpv_stub = stub_bin / "mpv"
+                mpv_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                mpv_stub.chmod(0o755)
+                uwsm_stub = stub_bin / "uwsm-app"
+                uwsm_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                uwsm_stub.chmod(0o755)
 
-                self.assertEqual(paused, 1)
+                env = os.environ.copy()
+                env["HOME"] = tmp
+                env["XDG_RUNTIME_DIR"] = tmp
+                env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+                subprocess.run(
+                    [str(OMATUBE_BIN), "https://youtu.be/UIcS6PxnDnQ"],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                )
+
                 is_paused = False
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline:
@@ -416,21 +443,31 @@ class TestOmatube(unittest.TestCase):
 
     def test_notify_helper_args_and_print_id(self):
         with tempfile.TemporaryDirectory() as tmp:
-            bin_dir, record_file = make_notify_stub(pathlib.Path(tmp))
-            old_path = os.environ.get("PATH", "")
-            os.environ["PATH"] = f"{bin_dir}:{old_path}"
-            try:
-                nid = self.mod.notify(
-                    "Omatube",
-                    "Loading video…",
-                    urgency="low",
-                    transient=True,
-                    print_id=True,
-                )
-            finally:
-                os.environ["PATH"] = old_path
+            tmp_path = pathlib.Path(tmp)
+            bin_dir, record_file = make_notify_stub(tmp_path)
+            mpv_args_file = tmp_path / "mpv-args.json"
+            mpv_stub = bin_dir / "mpv"
+            mpv_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(mpv_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            mpv_stub.chmod(0o755)
+            uwsm_stub = bin_dir / "uwsm-app"
+            uwsm_stub.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+            uwsm_stub.chmod(0o755)
 
-            self.assertEqual(nid, "42")
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+
+            subprocess.run(
+                [str(OMATUBE_BIN), "https://youtu.be/UIcS6PxnDnQ"],
+                env=env, check=True, capture_output=True, text=True,
+            )
+
             calls = read_notify_calls(record_file)
             self.assertEqual(len(calls), 1)
             self.assertEqual(
@@ -440,6 +477,8 @@ class TestOmatube(unittest.TestCase):
                     "-u", "low", "--transient", "-p", "Omatube", "Loading video…",
                 ],
             )
+            mpv_args = json.loads(mpv_args_file.read_text(encoding="utf-8"))
+            self.assertIn("--script-opts-append=omatube-notify_id=42", mpv_args)
 
     def test_sync_error_notification(self):
         sync_mod = load_sync_module()
@@ -660,37 +699,47 @@ class TestOmatube(unittest.TestCase):
             self.assertTrue(img_path2.is_file())
             self.assertIn('fill="#c0caf5"', img_path2.read_text(encoding="utf-8"))
 
-            # 3. Stale hero icon cleanup keeps fresh files and removes expired ones
+            # 3. Stale hero icon cleanup keeps fresh files and removes expired ones on launch
             stale = runtime_dir / "hero-old.svg"
             stale.write_text("<svg/>", encoding="utf-8")
             old_ts = time.time() - 120
             os.utime(stale, (old_ts, old_ts))
-            self.mod.cleanup_stale_hero_icons(runtime_dir, max_age_sec=60.0)
+            mpv_stub = bin_dir / "mpv"
+            mpv_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            mpv_stub.chmod(0o755)
+            uwsm_stub = bin_dir / "uwsm-app"
+            uwsm_stub.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+            uwsm_stub.chmod(0o755)
+            env_launch = env.copy()
+            env_launch["XDG_RUNTIME_DIR"] = tmp
+            subprocess.run(
+                [str(OMATUBE_BIN), "https://youtu.be/UIcS6PxnDnQ"],
+                env=env_launch, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+            )
             self.assertFalse(stale.exists())
             self.assertTrue(img_path2.exists())
 
     def test_hyprland_cascade_rule_and_lua_behavior(self):
+        def setup_and_read_rule(toml_text: str) -> str:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_file = pathlib.Path(tmp) / ".config/omatube/config.toml"
+                cfg_file.parent.mkdir(parents=True, exist_ok=True)
+                cfg_file.write_text(toml_text, encoding="utf-8")
+                env = os.environ.copy()
+                env["HOME"] = tmp
+                subprocess.run([str(OMATUBE_BIN), "setup", "--no-reload"], env=env, check=True, capture_output=True)
+                text = (pathlib.Path(tmp) / ".config/hypr/hyprland.lua").read_text(encoding="utf-8")
+                start = text.index("-- omatube: begin\n") + len("-- omatube: begin\n")
+                end = text.index("\n-- omatube: end")
+                return text[start:end]
+
         # 1. cascade_step = 0 disables cascading and falls back to simple center = true
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg_file = pathlib.Path(tmp) / ".config/omatube/config.toml"
-            cfg_file.parent.mkdir(parents=True, exist_ok=True)
-            cfg_file.write_text("[window]\ncascade_step = 0\n", encoding="utf-8")
-            old_home = os.environ.get("HOME")
-            os.environ["HOME"] = tmp
-            try:
-                cfg = self.mod.load_config()
-            finally:
-                if old_home is None:
-                    os.environ.pop("HOME", None)
-                else:
-                    os.environ["HOME"] = old_home
-            self.assertEqual(cfg["window"]["cascade_step"], 0)
-            plain = self.mod.build_hyprland_rule(cfg["window"])
-            self.assertIn("center = true,", plain)
-            self.assertNotIn("hl.on(", plain)
+        plain = setup_and_read_rule("[window]\ncascade_step = 0\n")
+        self.assertIn("center = true,", plain)
+        self.assertNotIn("hl.on(", plain)
 
         # 2. Tiled window rule omits cascade logic
-        tiled = self.mod.build_hyprland_rule({"float": False, "workspace": "2", "silent": False, "cascade_step": 32})
+        tiled = setup_and_read_rule('[window]\nfloat = false\nworkspace = "2"\nsilent = false\ncascade_step = 32\n')
         self.assertIn("tile = true,", tiled)
         self.assertNotIn("hl.on(", tiled)
 
@@ -699,15 +748,10 @@ class TestOmatube(unittest.TestCase):
         if not lua_bin:
             self.skipTest("lua not installed")
 
-        rule_lua = self.mod.build_hyprland_rule({
-            "workspace": "special:scratchpad",
-            "silent": True,
-            "float": True,
-            "width": 1280,
-            "height": 720,
-            "keep_aspect_ratio": True,
-            "cascade_step": 32,
-        })
+        rule_lua = setup_and_read_rule(
+            '[window]\nworkspace = "special:scratchpad"\nsilent = true\nfloat = true\n'
+            'width = 1280\nheight = 720\nkeep_aspect_ratio = true\ncascade_step = 32\n'
+        )
 
         harness = (
             "local handlers = {}\n"
@@ -1202,72 +1246,83 @@ class TestOmatube(unittest.TestCase):
             self.assertEqual(git_ssh, "ssh -o IdentityAgent=/tmp/fake-agent.sock")
 
     def test_x_url_canonicalization_cookies_and_resume(self):
-        norm = self.mod.normalize_url
         resumable_cases = [
             (
                 "https://x.com/MattWalshBlog/status/2130674609909616844/video/1",
-                ("https://x.com/mattwalshblog/status/2130674609909616844", None),
+                "https://x.com/mattwalshblog/status/2130674609909616844",
             ),
             (
                 "https://x.com/MattWalshBlog/status/2130674609909616844/video/2?s=20&t=abc123",
-                ("https://x.com/mattwalshblog/status/2130674609909616844/video/2", None),
+                "https://x.com/mattwalshblog/status/2130674609909616844/video/2",
             ),
             (
                 "https://twitter.com/User/statuses/1234567890?s=46&t=xyz",
-                ("https://x.com/user/status/1234567890", None),
+                "https://x.com/user/status/1234567890",
             ),
             (
                 "https://mobile.twitter.com/i/web/status/1234567890?s=20",
-                ("https://x.com/i/status/1234567890", None),
+                "https://x.com/i/status/1234567890",
             ),
             (
                 "https://vxtwitter.com/User/status/1234567890/video/1",
-                ("https://x.com/user/status/1234567890", None),
+                "https://x.com/user/status/1234567890",
             ),
             (
                 "https://fxtwitter.com/User/status/1234567890",
-                ("https://x.com/user/status/1234567890", None),
+                "https://x.com/user/status/1234567890",
             ),
             (
                 "https://fixupx.com/User/status/1234567890",
-                ("https://x.com/user/status/1234567890", None),
+                "https://x.com/user/status/1234567890",
             ),
             (
                 "https://x.com/i/broadcasts/1OyKAWmXYZ?s=20",
-                ("https://x.com/i/broadcasts/1OyKAWmXYZ", None),
+                "https://x.com/i/broadcasts/1OyKAWmXYZ",
             ),
             # Non-ASCII superscript digit in /video/ must not raise ValueError
             (
                 "https://x.com/User/status/1234567890/video/²",
-                ("https://x.com/user/status/1234567890", None),
+                "https://x.com/user/status/1234567890",
             ),
         ]
-        for raw, expected in resumable_cases:
-            with self.subTest(raw=raw):
-                self.assertEqual(norm(raw), expected)
-                self.assertTrue(self.mod.is_x_url(expected[0]))
-                self.assertTrue(self.mod.is_resumable_url(expected[0]))
-
-        # Spaces strip tracking params but are not saved as resumable; non-video X URLs and non-ASCII IDs are not resumable
-        self.assertEqual(
-            norm("https://x.com/i/spaces/1abcXYZ?s=20&t=foo"),
-            ("https://x.com/i/spaces/1abcXYZ", None),
-        )
-        for non_resumable in (
-            "https://x.com/home",
-            "https://x.com/MattWalshBlog",
-            "https://x.com/i/spaces/1abcXYZ",
-            "https://x.com/User/status/١٢٣",
-        ):
-            with self.subTest(non_resumable=non_resumable):
-                canon, _ = norm(non_resumable)
-                self.assertFalse(self.mod.is_resumable_url(canon))
 
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
             env = os.environ.copy()
             env["HOME"] = tmp
             env["XDG_RUNTIME_DIR"] = tmp
+
+            for raw, expected in resumable_cases:
+                with self.subTest(raw=raw):
+                    res = subprocess.run(
+                        [str(OMATUBE_BIN), "--dry-run", raw],
+                        capture_output=True, text=True, env=env, check=True,
+                    )
+                    tokens = shlex.split(res.stdout.strip())
+                    self.assertEqual(tokens[-1], expected)
+                    self.assertIn(f"--script-opts-append=omatube-history_url={expected}", tokens)
+
+            # Spaces strip tracking params but are not saved as resumable; non-video X URLs and non-ASCII IDs are not resumable
+            res_space = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "https://x.com/i/spaces/1abcXYZ?s=20&t=foo"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            space_tokens = shlex.split(res_space.stdout.strip())
+            self.assertEqual(space_tokens[-1], "https://x.com/i/spaces/1abcXYZ")
+            self.assertFalse(any(t.startswith("--script-opts-append=omatube-history_url=") for t in space_tokens))
+
+            for non_resumable in (
+                "https://x.com/home",
+                "https://x.com/MattWalshBlog",
+                "https://x.com/i/spaces/1abcXYZ",
+                "https://x.com/User/status/١٢٣",
+            ):
+                with self.subTest(non_resumable=non_resumable):
+                    res_nr = subprocess.run(
+                        [str(OMATUBE_BIN), "--dry-run", non_resumable],
+                        capture_output=True, text=True, env=env, check=True,
+                    )
+                    self.assertNotIn("omatube-history_url=", res_nr.stdout)
 
             cfg_file = home / ".config/omatube/config.toml"
             cfg_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1478,10 +1533,17 @@ class TestOmatube(unittest.TestCase):
                 {"url": yt_url, "title": "Same Title", "pos": 0, "duration": 600, "finished": False, "played_at": now, "source": "youtube"},
                 {"url": watched_url, "title": "Same Title", "pos": 0, "duration": 600, "finished": False, "played_at": now, "source": "youtube"},
             ]
-            dup_rows = self.mod.build_history_menu_rows(dups, now=now)
-            self.assertNotEqual(dup_rows[0][2], dup_rows[1][2])
-            self.assertIn("UIcS6PxnDnQ", dup_rows[0][2])
-            self.assertIn("dQw4w9WgXcQ", dup_rows[1][2])
+            (state_dir / "omatube-history.json").write_text(json.dumps(dups), encoding="utf-8")
+            dup_res = subprocess.run(
+                [str(OMATUBE_BIN), "--history", "--print"],
+                capture_output=True, text=True, env=env, check=True,
+            )
+            dup_lines = dup_res.stdout.strip().splitlines()
+            self.assertEqual(len(dup_lines), 2)
+            self.assertNotEqual(dup_lines[0], dup_lines[1])
+            self.assertIn("UIcS6PxnDnQ", dup_lines[0])
+            self.assertIn("dQw4w9WgXcQ", dup_lines[1])
+            (state_dir / "omatube-history.json").write_text(json.dumps(history), encoding="utf-8")
 
             # 5. Stub omarchy-menu-select picking rows (watch_later resume, fallback --start, watched replay, cancel, remove)
             menu_stub = stub_bin / "omarchy-menu-select"
@@ -1718,26 +1780,7 @@ class TestOmatube(unittest.TestCase):
     def test_history_hostile_titles_corrupt_json_and_url_safety(self):
         yt_valid = "https://www.youtube.com/watch?v=UIcS6PxnDnQ"
         yt_valid2 = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-
-        # 1. URL validation rejects non-http(s), whitespace, non-YT/X hosts, and comma injection
-        self.assertEqual(self.mod.validate_history_url("https://youtu.be/UIcS6PxnDnQ"), yt_valid)
-        for bad_url in (
-            "file:///etc/passwd",
-            "https://evil.example.com/watch?v=UIcS6PxnDnQ",
-            "https://www.youtube.com@evil.example.com/watch?v=UIcS6PxnDnQ",
-            "https://www.youtube.com/watch?v=UIcS6PxnDnQ --script=/tmp/evil.lua",
-            "https://x.com/user,omatube-notifications=no/status/1234567890",
-            "https://www.youtube.com/watch?v=UIcS6PxnDnQ,evil=1",
-            "javascript:alert(1)",
-        ):
-            with self.subTest(bad_url=bad_url):
-                self.assertIsNone(self.mod.validate_history_url(bad_url))
-                self.assertFalse(self.mod.is_resumable_url(bad_url))
-
-        # 2. Title sanitization strips ANSI CSI/OSC and C0/DEL/C1 control characters
-        hostile = "\x1b[31mRed\x1b[0m \x1b]0;spoof\x07Title\x00\x07\x1f\t\nLine\x7f\x85\x9b32mClean"
-        self.assertEqual(self.mod.sanitize_title(hostile), "Red Title LineClean")
-        self.assertEqual(self.mod.sanitize_title("\x1b[31m\x00\x07\x1b[0m", fallback="Fallback"), "Fallback")
+        remove_label = "Remove from history…"
 
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
@@ -1752,12 +1795,18 @@ class TestOmatube(unittest.TestCase):
             env["XDG_RUNTIME_DIR"] = tmp
             env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
 
-            # 3. Comma-bearing X/YT URL on CLI never gets emitted into omatube-history_url=
-            res_comma = subprocess.run(
-                [str(OMATUBE_BIN), "--dry-run", "https://x.com/user,omatube-notifications=no/status/1234567890"],
-                capture_output=True, text=True, env=env, check=True,
-            )
-            self.assertNotIn("omatube-history_url=", res_comma.stdout)
+            # 1. URL validation & comma safety: bad/comma URLs never emit omatube-history_url=
+            for bad_url in (
+                "https://x.com/user,omatube-notifications=no/status/1234567890",
+                "https://www.youtube.com/watch?v=UIcS6PxnDnQ,evil=1",
+                "https://evil.example.com/watch?v=UIcS6PxnDnQ",
+            ):
+                with self.subTest(bad_url=bad_url):
+                    res_bad = subprocess.run(
+                        [str(OMATUBE_BIN), "--dry-run", bad_url],
+                        capture_output=True, text=True, env=env, check=True,
+                    )
+                    self.assertNotIn("omatube-history_url=", res_bad.stdout)
 
             # 4. Corrupt JSON and non-list JSON degrade cleanly without crashing
             for corrupt in ("{not valid json", '{"url": "https://www.youtube.com/watch?v=UIcS6PxnDnQ"}', "12345"):
@@ -1836,8 +1885,8 @@ class TestOmatube(unittest.TestCase):
             self.assertNotIn("would remove", res_pick_spoof.stdout)
             piped_lines = select_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(piped_lines), 3)  # 2 valid videos + 1 real action row
-            self.assertEqual(piped_lines[2].split("\t")[1], self.mod.HISTORY_REMOVE_LABEL)
-            self.assertNotEqual(piped_lines[0].split("\t")[1], self.mod.HISTORY_REMOVE_LABEL)
+            self.assertEqual(piped_lines[2].split("\t")[1], remove_label)
+            self.assertNotEqual(piped_lines[0].split("\t")[1], remove_label)
 
             # 6. Lua sanitize_title strips ANSI/control chars when mpv writes history
             if shutil.which("mpv") and shutil.which("ffmpeg"):

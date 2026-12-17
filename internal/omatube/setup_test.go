@@ -1,0 +1,132 @@
+package omatube
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestBuildHyprlandRuleAndLuaExecution(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Window.CascadeStep = 0
+	plain := BuildHyprlandRule(cfg.Window)
+	if !strings.Contains(plain, "center = true,") || strings.Contains(plain, "hl.on(") {
+		t.Errorf("unexpected non-cascading rule:\n%s", plain)
+	}
+
+	tiled := BuildHyprlandRule(WindowConfig{
+		Float:       false,
+		Workspace:   "2",
+		Silent:      false,
+		CascadeStep: 32,
+	})
+	if !strings.Contains(tiled, "tile = true,") || strings.Contains(tiled, "hl.on(") {
+		t.Errorf("unexpected tiled rule:\n%s", tiled)
+	}
+
+	luaBin, err := exec.LookPath("lua")
+	if err != nil {
+		luaBin, err = exec.LookPath("luajit")
+	}
+	if err != nil {
+		t.Skip("lua/luajit not installed")
+	}
+
+	ruleLua := BuildHyprlandRule(DefaultConfig().Window)
+	harness := "local handlers = {}\n" +
+		"local moves = {}\n" +
+		"local o_calls = 0\n" +
+		"local initial_windows = {}\n" +
+		"o = {\n" +
+		"  window = function(cls, r)\n" +
+		"    o_calls = o_calls + 1\n" +
+		"    table.insert(moves, r.move)\n" +
+		"  end\n" +
+		"}\n" +
+		"hl = {\n" +
+		"  get_windows = function() return initial_windows end,\n" +
+		"  on = function(ev, fn) handlers[ev] = fn end,\n" +
+		"  window_rule = function(r) table.insert(moves, r.move) end,\n" +
+		"}\n" +
+		ruleLua + "\n" +
+		`handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x1" })` + "\n" +
+		`handlers["window.open"]({ class = "Alacritty", address = "0x99" })` + "\n" +
+		`handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x2" })` + "\n" +
+		`handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x3" })` + "\n" +
+		`handlers["window.destroy"]({ address = "0x2" })` + "\n" +
+		`handlers["window.open"]({ class = "dk.allandehn.mpv-youtube", address = "0x4" })` + "\n" +
+		`handlers["window.destroy"]({ address = "0x1" })` + "\n" +
+		`handlers["window.destroy"]({ address = "0x3" })` + "\n" +
+		`handlers["window.destroy"]({ address = "0x4" })` + "\n" +
+		`print("O_CALLS=" .. o_calls)` + "\n" +
+		`for i, m in ipairs(moves) do print(i .. ":" .. m) end` + "\n"
+
+	out, err := exec.Command(luaBin, "-e", harness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("lua harness failed: %v\n%s", err, out)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if lines[0] != "O_CALLS=1" {
+		t.Fatalf("lines[0] = %q, want O_CALLS=1", lines[0])
+	}
+	expectedOffsets := []string{"0", "32", "64", "96", "32", "96", "0", "0", "0"}
+	if len(lines)-1 != len(expectedOffsets) {
+		t.Fatalf("got %d move lines, want %d:\n%s", len(lines)-1, len(expectedOffsets), out)
+	}
+	for i, off := range expectedOffsets {
+		want := strings.Join([]string{
+			strings.TrimSpace(lines[0]),
+		}, "")
+		_ = want
+		wantLine := ""
+		switch i {
+		default:
+			wantLine = string(rune('1'+i)) + ":(monitor_w-1280)/2+(" + off + ") (monitor_h-720)/2+(" + off + ")"
+		}
+		if lines[i+1] != wantLine {
+			t.Errorf("line %d = %q, want %q", i+1, lines[i+1], wantLine)
+		}
+	}
+
+	reloadHarness := "local last_move = nil\n" +
+		"o = { window = function(_, r) last_move = r.move end }\n" +
+		"hl = {\n" +
+		`  get_windows = function() return { { class = "dk.allandehn.mpv-youtube", address = "0xa" }, { class = "dk.allandehn.mpv-youtube", address = "0xb" } } end,` + "\n" +
+		"  on = function() end,\n" +
+		"  window_rule = function(r) last_move = r.move end,\n" +
+		"}\n" +
+		ruleLua + "\nprint(last_move)\n"
+
+	reloadOut, err := exec.Command(luaBin, "-e", reloadHarness).CombinedOutput()
+	if err != nil {
+		t.Fatalf("reload lua harness failed: %v\n%s", err, reloadOut)
+	}
+	if got := strings.TrimSpace(string(reloadOut)); got != "(monitor_w-1280)/2+(64) (monitor_h-720)/2+(64)" {
+		t.Errorf("reload move = %q, want +64", got)
+	}
+}
+
+func TestUpsertAndRemoveBlockIdempotent(t *testing.T) {
+	tmp := t.TempDir()
+	p := filepath.Join(tmp, "test.conf")
+	if err := os.WriteFile(p, []byte("volume=80\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	UpsertBlock(p, "# omatube: begin", "# omatube: end", "line1=1\nline2=$2", false)
+	first, _ := os.ReadFile(p)
+	UpsertBlock(p, "# omatube: begin", "# omatube: end", "line1=1\nline2=$2", false)
+	second, _ := os.ReadFile(p)
+	if string(first) != string(second) {
+		t.Errorf("UpsertBlock not idempotent:\n%s\nvs\n%s", first, second)
+	}
+	if !strings.Contains(string(first), "line2=$2") {
+		t.Errorf("$2 damaged in UpsertBlock: %s", first)
+	}
+	RemoveBlock(p, "# omatube: begin", "# omatube: end", false)
+	after, _ := os.ReadFile(p)
+	if string(after) != "volume=80\n" {
+		t.Errorf("RemoveBlock left %q, want %q", after, "volume=80\n")
+	}
+}
