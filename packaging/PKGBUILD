@@ -1,11 +1,13 @@
 # Maintainer: Allan Dehn <allandehn@proton.me>
 pkgname=omatube
-pkgver=0.2.8
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Scratchpad YouTube & X mpv player with clipboard launch, local resume, and YouTube progress sync'
-arch=('any')
+arch=('x86_64' 'aarch64')
 url='https://github.com/allandehn/omatube'
 license=('MIT')
+options=('!debug' '!lto')
+makedepends=('go')
 depends=(
   'mpv'
   'yt-dlp'
@@ -26,7 +28,31 @@ install=omatube.install
 source=("$pkgname-$pkgver.tar.gz::https://github.com/allandehn/omatube/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
 
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  local goarch
+  case "$CARCH" in
+    x86_64) goarch=amd64 ;;
+    aarch64) goarch=arm64 ;;
+    *)
+      echo "Unsupported CARCH: $CARCH" >&2
+      return 1
+      ;;
+  esac
+  mkdir -p bin
+  export GOOS=linux
+  export GOARCH="$goarch"
+  export CGO_ENABLED=0
+  export GOCACHE="$srcdir/go-cache"
+  export GOTOOLCHAIN=local
+  go build -buildmode=pie -trimpath -mod=readonly -modcacherw -ldflags="-s -w" -o bin/omatube ./cmd/omatube
+}
+
 check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  export GOCACHE="$srcdir/go-cache"
+  export GOTOOLCHAIN=local
+  go test ./...
   /usr/bin/python3 "$srcdir/$pkgname-$pkgver/tests/test_omatube.py"
 }
 

@@ -118,23 +118,30 @@ t_tty() {
 [[ $VER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "usage: $0 [--dry-run] X.Y.Z [NOTES_FILE]"
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 load_github_key
-PKG=omatube-$VER-1-any.pkg.tar.zst
+PKG_X86_64=omatube-$VER-1-x86_64.pkg.tar.zst
+PKG_AARCH64=omatube-$VER-1-aarch64.pkg.tar.zst
 WORK=$(mktemp -d /tmp/omatube-rel.XXXX)
 cleanup() { rm -rf "$WORK"; }
 trap cleanup EXIT
 
 step "Preflight"
 [[ -z $(git status --porcelain) ]] || die "working tree not clean (commit or stash first)"
+[[ $(uname -m) == x86_64 ]] || die "release.sh must run on x86_64 (builds native x86_64 and cross-compiles aarch64)"
 if (( ! DRY )); then
   [[ $(git branch --show-current) == main ]] || die "not on main"
 fi
-for cmd in python3 makepkg repo-add curl; do command -v "$cmd" >/dev/null || die "missing tool: $cmd"; done
+for cmd in go python3 pacman makepkg repo-add curl file; do command -v "$cmd" >/dev/null || die "missing tool: $cmd"; done
+pacman -T go >/dev/null 2>&1 || die "install Arch's go package (pacman), makepkg needs it"
 bash -n install.sh scripts/release.sh || die "shell syntax check failed"
 if command -v shellcheck >/dev/null; then shellcheck install.sh scripts/release.sh || die "shellcheck failed"; fi
 git rev-parse -q --verify "refs/tags/v$VER" >/dev/null && die "tag v$VER exists locally"
 
-[[ $(/usr/bin/python3 bin/omatube --version) == "omatube $VER" ]] \
-  || die "bin/omatube --version is '$(/usr/bin/python3 bin/omatube --version)', expected 'omatube $VER' (bump via PR first)"
+mkdir -p "$WORK/stage/bin"
+ln -s "$(pwd)/share" "$WORK/stage/share"
+CGO_ENABLED=0 go build -trimpath -o "$WORK/stage/bin/omatube" ./cmd/omatube || die "go build failed"
+BIN_VER=$("$WORK/stage/bin/omatube" --version)
+[[ $BIN_VER == "omatube $VER" ]] \
+  || die "omatube --version is '$BIN_VER', expected 'omatube $VER' (bump via PR first)"
 grep -qx "pkgver=$VER" packaging/PKGBUILD \
   || die "packaging/PKGBUILD pkgver does not match $VER (bump via PR first)"
 
@@ -163,73 +170,142 @@ else die "no release notes: pass NOTES_FILE or set \$NOTES (no editor is opened)
 fi
 [[ -s $NOTES_OUT ]] || die "release notes are empty"
 
-step "Headless tests"
-t 120 /usr/bin/python3 tests/test_omatube.py -v > "$WORK/test.log" 2>&1 || { cat "$WORK/test.log" >&2; die "headless tests failed"; }
+step "Headless tests (native x86_64)"
+t 120 go test -v ./... > "$WORK/go-test.log" 2>&1 || { cat "$WORK/go-test.log" >&2; die "go tests failed"; }
+t 120 env OMATUBE_BIN="$WORK/stage/bin/omatube" /usr/bin/python3 tests/test_omatube.py -v > "$WORK/test.log" 2>&1 || { cat "$WORK/test.log" >&2; die "headless tests failed"; }
 
-if (( DRY )); then
-  step "[dry-run] skip tag and push; archive HEAD instead"
-  t 120 git archive --format=tar.gz --prefix="omatube-$VER/" -o "$WORK/omatube-$VER.tar.gz" HEAD
-else
-  step "Tag v$VER and push tag"
-  t 60 git tag -a "v$VER" -m "Omatube $VER"
-  t_tty 180 git push -q origin "v$VER"
-fi
+step "Archive HEAD source tarball (before any tag/push)"
+t 120 git archive --format=tar.gz --prefix="omatube-$VER/" -o "$WORK/omatube-$VER.tar.gz" HEAD
 
-cp packaging/PKGBUILD packaging/omatube.install "$WORK/"
-if (( DRY )); then
-  step "[dry-run] Build unsigned package (makepkg)"
-  ( cd "$WORK" && t 600 makepkg -f --noconfirm >"$WORK/makepkg.log" 2>&1 ) \
-    || { tail -20 "$WORK/makepkg.log" >&2; die "makepkg failed"; }
-else
-  step "Build and sign the package (makepkg --sign)"
-  TIMEOUT_HINT="a gpg passphrase dialog may be waiting on the desktop"
-  ( cd "$WORK" && t 600 makepkg --sign --key "$KEY" -f --noconfirm >"$WORK/makepkg.log" 2>&1 ) \
-    || { tail -20 "$WORK/makepkg.log" >&2; die "makepkg failed (if gpg asked for a passphrase, unlock the key with: echo | gpg --clearsign -u $KEY >/dev/null, then rerun)"; }
+build_arch_pkg() {
+  local arch=$1
+  local bdir="$WORK/build-$arch"
+  mkdir -p "$bdir"
+  cp packaging/PKGBUILD packaging/omatube.install "$bdir/"
+  ln -sf "$WORK/omatube-$VER.tar.gz" "$bdir/omatube-$VER.tar.gz"
+
+  local mflags=(-f --noconfirm)
+  if [[ $arch == aarch64 ]]; then
+    cat > "$WORK/makepkg-aarch64.conf" <<'EOF'
+source /etc/makepkg.conf
+CARCH="aarch64"
+CHOST="aarch64-unknown-linux-gnu"
+OPTIONS+=(!strip !debug)
+EOF
+    mflags=(--config "$WORK/makepkg-aarch64.conf" --nocheck -f --noconfirm)
+  fi
+  if (( ! DRY )); then
+    mflags+=(--sign --key "$KEY")
+    TIMEOUT_HINT="a gpg passphrase dialog may be waiting on the desktop"
+  fi
+  ( cd "$bdir" && t 600 makepkg "${mflags[@]}" >"$WORK/makepkg-$arch.log" 2>&1 ) \
+    || { tail -20 "$WORK/makepkg-$arch.log" >&2; die "makepkg ($arch) failed"; }
   TIMEOUT_HINT=
-fi
+}
 
-mkdir -p "$WORK/r" "$WORK/up"
-if (( DRY )); then
-  step "[dry-run] Build unsigned repo database"
-  cp "$WORK/$PKG" "$WORK/r/"
-  ( cd "$WORK/r" && t 300 repo-add -q omatube.db.tar.gz "$PKG" )
-  for f in db files; do
-    cp "$WORK/r/omatube.$f.tar.gz" "$WORK/up/omatube.$f"
+verify_and_stage_repo() {
+  local arch=$1 pkg=$2 expected_elf=$3
+  local bdir="$WORK/build-$arch"
+  local pkg_path="$bdir/$pkg"
+  [[ -f $pkg_path ]] || die "missing built package: $pkg_path"
+
+  local pl
+  pl=$(tar --zstd -tf "$pkg_path")
+  for f in usr/bin/omatube usr/bin/omatube-sync usr/share/omatube/youtube-progress-sync.lua usr/share/omatube/config.toml usr/share/licenses/omatube/LICENSE usr/share/doc/omatube/README.md; do
+    grep -qx "$f" <<<"$pl" || die "$pkg lacks $f"
   done
-  cp "$WORK/$PKG" "$WORK/up/"
+
+  mkdir -p "$WORK/verify-$arch"
+  tar --zstd -xf "$pkg_path" -C "$WORK/verify-$arch" usr/bin/omatube
+  local file_desc
+  file_desc=$(file "$WORK/verify-$arch/usr/bin/omatube")
+  printf '  [%s] %s\n' "$arch" "${file_desc#"$WORK/verify-$arch/"}"
+  grep -qF "$expected_elf" <<<"$file_desc" || die "$pkg usr/bin/omatube does not look like $expected_elf: $file_desc"
+
+  local rdir="$WORK/r-$arch"
+  local udir="$WORK/up-$arch"
+  mkdir -p "$rdir" "$udir"
+  cp "$pkg_path" "$rdir/"
+  if (( DRY )); then
+    ( cd "$rdir" && t 300 repo-add -q omatube.db.tar.gz "$pkg" )
+    for f in db files; do
+      cp "$rdir/omatube.$f.tar.gz" "$udir/omatube.$f"
+    done
+    cp "$pkg_path" "$udir/"
+  else
+    cp "$pkg_path.sig" "$rdir/"
+    TIMEOUT_HINT="a gpg passphrase dialog may be waiting on the desktop"
+    ( cd "$rdir" && t 300 repo-add -q -s -k "$KEY" omatube.db.tar.gz "$pkg" )
+    TIMEOUT_HINT=
+    for f in db files; do
+      cp "$rdir/omatube.$f.tar.gz" "$udir/omatube.$f"
+      cp "$rdir/omatube.$f.tar.gz.sig" "$udir/omatube.$f.sig"
+    done
+    cp "$pkg_path" "$pkg_path.sig" "$udir/"
+    for f in omatube.db omatube.files "$pkg"; do
+      t 30 gpg --batch --verify "$udir/$f.sig" "$udir/$f" 2>/dev/null || die "bad signature on $arch/$f"
+    done
+  fi
+  tar tzf "$udir/omatube.db" | grep -q "^omatube-$VER-1/" || die "$arch repo db does not list omatube-$VER-1"
+}
+
+if (( DRY )); then
+  step "[dry-run] Build unsigned x86_64 package (native + check)"
+  build_arch_pkg x86_64
+  step "[dry-run] Build unsigned aarch64 package (cross-compiled on x86_64; binary NOT executed/tested here)"
+  build_arch_pkg aarch64
+  step "[dry-run] Verify binaries and build unsigned repo databases"
 else
-  step "Signed repo database"
-  cp "$WORK/$PKG" "$WORK/$PKG.sig" "$WORK/r/"
-  TIMEOUT_HINT="a gpg passphrase dialog may be waiting on the desktop"
-  ( cd "$WORK/r" && t 300 repo-add -q -s -k "$KEY" omatube.db.tar.gz "$PKG" )
-  TIMEOUT_HINT=
-  for f in db files; do
-    cp "$WORK/r/omatube.$f.tar.gz" "$WORK/up/omatube.$f"
-    cp "$WORK/r/omatube.$f.tar.gz.sig" "$WORK/up/omatube.$f.sig"
-  done
-  cp "$WORK/$PKG" "$WORK/$PKG.sig" "$WORK/up/"
-  for f in omatube.db omatube.files "$PKG"; do t 30 gpg --batch --verify "$WORK/up/$f.sig" "$WORK/up/$f" 2>/dev/null || die "bad signature on $f"; done
+  step "Build and sign x86_64 package (native + check)"
+  build_arch_pkg x86_64
+  step "Build and sign aarch64 package (cross-compiled on x86_64; binary NOT executed/tested here)"
+  build_arch_pkg aarch64
+  step "Verify binaries and build signed repo databases"
 fi
 
-PL=$(tar --zstd -tf "$WORK/$PKG")
-for f in usr/bin/omatube usr/bin/omatube-sync usr/share/omatube/youtube-progress-sync.lua usr/share/omatube/config.toml usr/share/licenses/omatube/LICENSE usr/share/doc/omatube/README.md; do
-  grep -qx "$f" <<<"$PL" || die "package lacks $f"
-done
-tar tzf "$WORK/up/omatube.db" | grep -q "^omatube-$VER-1/" || die "repo db does not list omatube-$VER-1"
+verify_and_stage_repo x86_64 "$PKG_X86_64" "x86-64"
+verify_and_stage_repo aarch64 "$PKG_AARCH64" "ARM aarch64"
 
 if (( DRY )); then
-  step "[dry-run] would tag v$VER at $(git rev-parse --short HEAD) and upload to release 'repo': $(cd "$WORK/up" && echo *)"
-  step "[dry-run] would create release 'Omatube $VER' (latest). Notes:"; cat "$NOTES_OUT"
+  HEAD_SHA=$(git rev-parse HEAD)
+  SHORT_SHA=$(git rev-parse --short HEAD)
+  step "[dry-run] Summary of remote actions for a real $VER release (nothing modified)"
+  echo "  Note: x86_64 binary passed native go + Python tests; aarch64 binary was cross-compiled on x86_64 and NOT tested here."
+  echo "  Git tag & push: create annotated tag v$VER at $SHORT_SHA and push to origin"
+  echo "  Release 'repo' (x86_64 — existing release updated in place):"
+  echo "    upload (--clobber): $PKG_X86_64 $PKG_X86_64.sig omatube.db omatube.db.sig omatube.files omatube.files.sig"
+  echo "    delete prior omatube-*.pkg.tar.zst(.sig) assets on 'repo' not matching $PKG_X86_64(.sig)"
+  echo "  Release 'repo-aarch64' (aarch64 — if absent, creates git tag repo-aarch64 at $SHORT_SHA via --target $HEAD_SHA and GitHub release 'repo-aarch64' with --latest=false):"
+  echo "    upload (--clobber): $PKG_AARCH64 $PKG_AARCH64.sig omatube.db omatube.db.sig omatube.files omatube.files.sig"
+  echo "    delete prior omatube-*.pkg.tar.zst(.sig) assets on 'repo-aarch64' not matching $PKG_AARCH64(.sig)"
+  echo "  GitHub release 'Omatube $VER' (tag v$VER, --latest --verify-tag). Notes:"
+  cat "$NOTES_OUT"
   step "Dry run OK. Nothing signed, tagged, pushed, or published."
   exit 0
 fi
 
-step "Upload to the 'repo' release"
-t 60 gh release view repo -R "$REPO" >/dev/null 2>&1 \
-  || t 120 gh release create repo -R "$REPO" --title "Package repository" --notes "Signed pacman repo for Omatube." --latest=false
-OLD=$(t 60 gh release view repo -R "$REPO" --json assets -q '.assets[].name' | grep -E '^omatube-.*\.pkg\.tar\.zst(\.sig)?$' | grep -v "^$PKG" || true)
-t 600 gh release upload repo -R "$REPO" --clobber "$WORK"/up/*
-for a in $OLD; do t 60 gh release delete-asset repo "$a" -R "$REPO" -y; done
+HEAD_SHA=$(git rev-parse HEAD)
+step "Tag v$VER and push tag (after both builds succeeded)"
+t 60 git tag -a "v$VER" -m "Omatube $VER"
+t_tty 180 git push -q origin "v$VER"
+
+upload_repo_release() {
+  local tag=$1 title=$2 notes=$3 pkg=$4 udir=$5
+  t 60 gh release view "$tag" -R "$REPO" >/dev/null 2>&1 \
+    || t 120 gh release create "$tag" -R "$REPO" --target "$HEAD_SHA" --title "$title" --notes "$notes" --latest=false
+  local old
+  old=$(t 60 gh release view "$tag" -R "$REPO" --json assets -q '.assets[].name' \
+    | grep -E '^omatube-.*\.pkg\.tar\.zst(\.sig)?$' \
+    | grep -vxF -e "$pkg" -e "$pkg.sig" || true)
+  t 600 gh release upload "$tag" -R "$REPO" --clobber "$udir"/*
+  for a in $old; do
+    t 60 gh release delete-asset "$tag" "$a" -R "$REPO" -y
+  done
+}
+
+step "Upload to 'repo' (x86_64) and 'repo-aarch64' (aarch64) releases"
+upload_repo_release repo "Package repository" "Signed pacman repo for Omatube (x86_64)." "$PKG_X86_64" "$WORK/up-x86_64"
+upload_repo_release repo-aarch64 "Package repository (aarch64)" "Signed pacman repo for Omatube (aarch64)." "$PKG_AARCH64" "$WORK/up-aarch64"
 
 step "Publish release Omatube $VER"
 t 120 gh release create "v$VER" -R "$REPO" --title "Omatube $VER" --notes-file "$NOTES_OUT" --latest --verify-tag
@@ -238,12 +314,18 @@ step "Public verification"
 sleep 3
 TAG=$(curl -fsSL --max-time 60 "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
 [[ $TAG == "v$VER" ]] || die "latest release is '$TAG', expected v$VER"
-curl -fsSL --max-time 120 "https://github.com/$REPO/releases/download/repo/omatube.db" | tar tz | grep -q "^omatube-$VER-1/" \
-  || die "public repo db does not list omatube-$VER-1"
-for u in "https://raw.githubusercontent.com/$REPO/main/install.sh" "https://github.com/$REPO/releases/download/repo/omatube.db.sig" \
+for spec in "repo:$PKG_X86_64" "repo-aarch64:$PKG_AARCH64"; do
+  rtag=${spec%%:*}
+  rpkg=${spec#*:}
+  curl -fsSL --max-time 120 "https://github.com/$REPO/releases/download/$rtag/omatube.db" | tar tz | grep -q "^omatube-$VER-1/" \
+    || die "public $rtag db does not list omatube-$VER-1"
+  curl -fsIL --max-time 60 -o /dev/null "https://github.com/$REPO/releases/download/$rtag/omatube.db.sig" \
+    || die "public $rtag db.sig not reachable"
+  curl -fsSL --max-time 300 "https://github.com/$REPO/releases/download/$rtag/$rpkg" | tar --zstd -t | grep -qx usr/bin/omatube \
+    || die "public $rtag package lacks usr/bin/omatube"
+done
+for u in "https://raw.githubusercontent.com/$REPO/main/install.sh" \
          "https://github.com/allandehn/omaear/releases/download/repo/omaear.asc"; do
   curl -fsIL --max-time 60 -o /dev/null "$u" || die "installer URL not reachable: $u"
 done
-curl -fsSL --max-time 300 "https://github.com/$REPO/releases/download/repo/$PKG" | tar --zstd -t | grep -qx usr/bin/omatube \
-  || die "public package lacks usr/bin/omatube"
 step "Released Omatube $VER: https://github.com/$REPO/releases/tag/v$VER"
