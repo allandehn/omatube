@@ -14,11 +14,26 @@ Not affiliated with YouTube, Google, or Omarchy.
 
 ## Installation (Fresh Omarchy System)
 
-Install the signed `[omatube]` pacman repository and configure your user environment (updates then arrive automatically with `omarchy update`):
+Install the signed `[omatube]` pacman repository (`x86_64` and `aarch64` supported) and configure your user environment (updates then arrive automatically with `omarchy update`):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/allandehn/omatube/main/install.sh | bash
 ```
+
+If adding `[omatube]` to `/etc/pacman.conf` manually, point `Server` at your architecture's repository database:
+
+- **`x86_64`:**
+  ```ini
+  [omatube]
+  Server = https://github.com/allandehn/omatube/releases/download/repo
+  ```
+- **`aarch64` (ARM):**
+  ```ini
+  [omatube]
+  Server = https://github.com/allandehn/omatube/releases/download/repo-aarch64
+  ```
+
+> **Note for existing `aarch64` users upgrading from `0.2.8` (`-any`) or older:** Update `Server = .../releases/download/repo` in `/etc/pacman.conf` to `Server = .../releases/download/repo-aarch64` (or re-run `install.sh`), then run `sudo pacman -Syu`.
 
 Or build and run setup from a local checkout (requires Go; see [SPEC.md](SPEC.md) for the upcoming Media Console roadmap):
 
