@@ -267,6 +267,7 @@ verify_and_stage_repo x86_64 "$PKG_X86_64" "x86-64"
 verify_and_stage_repo aarch64 "$PKG_AARCH64" "ARM aarch64"
 
 if (( DRY )); then
+  HEAD_SHA=$(git rev-parse HEAD)
   SHORT_SHA=$(git rev-parse --short HEAD)
   step "[dry-run] Summary of remote actions for a real $VER release (nothing modified)"
   echo "  Note: x86_64 binary passed native go + Python tests; aarch64 binary was cross-compiled on x86_64 and NOT tested here."
@@ -274,7 +275,7 @@ if (( DRY )); then
   echo "  Release 'repo' (x86_64 — existing release updated in place):"
   echo "    upload (--clobber): $PKG_X86_64 $PKG_X86_64.sig omatube.db omatube.db.sig omatube.files omatube.files.sig"
   echo "    delete prior omatube-*.pkg.tar.zst(.sig) assets on 'repo' not matching $PKG_X86_64(.sig)"
-  echo "  Release 'repo-aarch64' (aarch64 — created with --latest=false if absent):"
+  echo "  Release 'repo-aarch64' (aarch64 — if absent, creates git tag repo-aarch64 at $SHORT_SHA via --target $HEAD_SHA and GitHub release 'repo-aarch64' with --latest=false):"
   echo "    upload (--clobber): $PKG_AARCH64 $PKG_AARCH64.sig omatube.db omatube.db.sig omatube.files omatube.files.sig"
   echo "    delete prior omatube-*.pkg.tar.zst(.sig) assets on 'repo-aarch64' not matching $PKG_AARCH64(.sig)"
   echo "  GitHub release 'Omatube $VER' (tag v$VER, --latest --verify-tag). Notes:"
@@ -283,6 +284,7 @@ if (( DRY )); then
   exit 0
 fi
 
+HEAD_SHA=$(git rev-parse HEAD)
 step "Tag v$VER and push tag (after both builds succeeded)"
 t 60 git tag -a "v$VER" -m "Omatube $VER"
 t_tty 180 git push -q origin "v$VER"
@@ -290,7 +292,7 @@ t_tty 180 git push -q origin "v$VER"
 upload_repo_release() {
   local tag=$1 title=$2 notes=$3 pkg=$4 udir=$5
   t 60 gh release view "$tag" -R "$REPO" >/dev/null 2>&1 \
-    || t 120 gh release create "$tag" -R "$REPO" --title "$title" --notes "$notes" --latest=false
+    || t 120 gh release create "$tag" -R "$REPO" --target "$HEAD_SHA" --title "$title" --notes "$notes" --latest=false
   local old
   old=$(t 60 gh release view "$tag" -R "$REPO" --json assets -q '.assets[].name' \
     | grep -E '^omatube-.*\.pkg\.tar\.zst(\.sig)?$' \

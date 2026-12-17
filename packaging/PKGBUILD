@@ -45,7 +45,7 @@ build() {
   export CGO_ENABLED=0
   export GOCACHE="$srcdir/go-cache"
   export GOTOOLCHAIN=local
-  go build -buildmode=pie -trimpath -mod=readonly -modcacherw -o bin/omatube ./cmd/omatube
+  go build -buildmode=pie -trimpath -mod=readonly -modcacherw -ldflags="-s -w" -o bin/omatube ./cmd/omatube
 }
 
 check() {

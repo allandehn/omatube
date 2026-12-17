@@ -3,6 +3,61 @@
 # Shady), adds the [omatube] pacman repo, installs the package, and runs
 # `omatube setup`. Updates then arrive with `omarchy update`. Safe to run again.
 set -euo pipefail
+
+migrate_pacman_conf_aarch64() {
+    local conf=$1 old_url=$2 new_url=$3
+    [[ -f $conf ]] || return 0
+
+    local tmp
+    tmp=$(mktemp)
+    if ! awk -v old_srv="Server = $old_url" -v new_srv="Server = $new_url" '
+        /^\[omatube\][[:space:]]*$/ { in_sec = 1; print; next }
+        /^\[/ { in_sec = 0; print; next }
+        {
+            if (in_sec && $0 == old_srv) {
+                print new_srv
+            } else {
+                print
+            }
+        }
+    ' "$conf" > "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    if cmp -s "$conf" "$tmp"; then
+        rm -f "$tmp"
+        return 0
+    fi
+
+    echo "Migrating [omatube] repository URL in $conf to $new_url..."
+    local -a priv=()
+    if [[ ! -w $(dirname "$conf") || ! -w $conf ]]; then
+        priv=(sudo)
+    fi
+
+    local dir_tmp=""
+    if ! dir_tmp=$("${priv[@]}" mktemp "${conf}.omatube-tmp.XXXXXX"); then
+        rm -f "$tmp"
+        return 1
+    fi
+    if "${priv[@]}" cp -a "$conf" "${conf}.omatube-bak" &&
+       "${priv[@]}" tee "$dir_tmp" < "$tmp" >/dev/null &&
+       "${priv[@]}" chmod --reference="$conf" "$dir_tmp" &&
+       { [[ ${#priv[@]} -eq 0 ]] || "${priv[@]}" chown --reference="$conf" "$dir_tmp"; } &&
+       "${priv[@]}" mv -f "$dir_tmp" "$conf"; then
+        rm -f "$tmp"
+        return 0
+    fi
+    "${priv[@]}" rm -f "$dir_tmp" 2>/dev/null || true
+    rm -f "$tmp"
+    return 1
+}
+
+if [[ -n ${BASH_SOURCE[0]:-} && ${BASH_SOURCE[0]} != "$0" ]]; then
+    return 0
+fi
+
 KEY=AC6FF13C76D8916CCCF2DA05C3225162B5257DB4
 BASE_URL=https://github.com/allandehn/omatube/releases/download
 ARCH=$(uname -m)
@@ -29,11 +84,10 @@ if ! sudo pacman-key --list-keys "$KEY" >/dev/null 2>&1; then
 fi
 sudo pacman-key --lsign-key "$KEY" >/dev/null
 
-if ! grep -q '^\[omatube\]' /etc/pacman.conf; then
+if ! grep -qE '^\[omatube\][[:space:]]*$' /etc/pacman.conf; then
     printf '\n[omatube]\nServer = %s\n' "$REPO" | sudo tee -a /etc/pacman.conf >/dev/null
-elif [[ $ARCH == aarch64 ]] && grep -qxF "Server = $BASE_URL/repo" /etc/pacman.conf; then
-    echo "Migrating [omatube] repository URL in /etc/pacman.conf to $REPO..."
-    sudo sed -i "s|^Server = $BASE_URL/repo\$|Server = $REPO|" /etc/pacman.conf
+elif [[ $ARCH == aarch64 ]]; then
+    migrate_pacman_conf_aarch64 /etc/pacman.conf "$BASE_URL/repo" "$REPO"
 fi
 sudo pacman -Sy
 omarchy pkg add omatube

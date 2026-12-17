@@ -20,6 +20,7 @@ OMATUBE_BIN = pathlib.Path(os.environ.get("OMATUBE_BIN") or (REPO_ROOT / "bin" /
 OMATUBE_SYNC_BIN = REPO_ROOT / "bin" / "omatube-sync"
 LUA_SCRIPT = REPO_ROOT / "share" / "youtube-progress-sync.lua"
 ICON_SVG = REPO_ROOT / "share" / "omatube-symbolic.svg"
+INSTALL_SCRIPT = REPO_ROOT / "install.sh"
 RELEASE_SCRIPT = REPO_ROOT / "scripts" / "release.sh"
 
 
@@ -1937,6 +1938,92 @@ class TestOmatube(unittest.TestCase):
                 )
                 recorded = json.loads(hist_file.read_text(encoding="utf-8"))
                 self.assertEqual(recorded[0]["title"], "Hostile Title")
+
+    def test_install_sh_pacman_conf_migration(self):
+        subprocess.run(["bash", "-n", str(INSTALL_SCRIPT)], check=True)
+        old_url = "https://github.com/allandehn/omatube/releases/download/repo"
+        new_url = "https://github.com/allandehn/omatube/releases/download/repo-aarch64"
+
+        def run_migrate(conf_path: pathlib.Path) -> subprocess.CompletedProcess:
+            cmd = (
+                "set -euo pipefail\n"
+                f"source {shlex.quote(str(INSTALL_SCRIPT))}\n"
+                f"migrate_pacman_conf_aarch64 {shlex.quote(str(conf_path))} {shlex.quote(old_url)} {shlex.quote(new_url)}\n"
+            )
+            return subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, check=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+
+            # 1. Scoped migration: only replaces exact Server line inside [omatube], ignores [other] & commented [omatube], writes backup
+            conf = tmp_path / "pacman.conf"
+            orig = (
+                "[options]\n"
+                "Architecture = auto\n\n"
+                "[other]\n"
+                f"Server = {old_url}\n\n"
+                "# [omatube]\n"
+                f"# Server = {old_url}\n\n"
+                "[omatube]\n"
+                "SigLevel = Optional TrustAll\n"
+                f"Server = {old_url}\n"
+                f"Server = {old_url}-extra\n\n"
+                "[after]\n"
+                f"Server = {old_url}\n"
+            )
+            conf.write_text(orig, encoding="utf-8")
+            conf.chmod(0o640)
+
+            res = run_migrate(conf)
+            self.assertIn("Migrating [omatube] repository URL", res.stdout)
+            bak = pathlib.Path(f"{conf}.omatube-bak")
+            self.assertTrue(bak.is_file())
+            self.assertEqual(bak.read_text(encoding="utf-8"), orig)
+            self.assertEqual(conf.stat().st_mode & 0o777, 0o640)
+
+            expected = (
+                "[options]\n"
+                "Architecture = auto\n\n"
+                "[other]\n"
+                f"Server = {old_url}\n\n"
+                "# [omatube]\n"
+                f"# Server = {old_url}\n\n"
+                "[omatube]\n"
+                "SigLevel = Optional TrustAll\n"
+                f"Server = {new_url}\n"
+                f"Server = {old_url}-extra\n\n"
+                "[after]\n"
+                f"Server = {old_url}\n"
+            )
+            self.assertEqual(conf.read_text(encoding="utf-8"), expected)
+
+            # 2. Re-running on already-migrated file is a strict no-op (does not touch file or backup)
+            bak.write_text("KEEP_BAK\n", encoding="utf-8")
+            res2 = run_migrate(conf)
+            self.assertEqual(res2.stdout, "")
+            self.assertEqual(conf.read_text(encoding="utf-8"), expected)
+            self.assertEqual(bak.read_text(encoding="utf-8"), "KEEP_BAK\n")
+
+            # 3. Commented-out [omatube] with legacy Server line is ignored (no change, no backup)
+            commented = tmp_path / "commented.conf"
+            commented_orig = f"# [omatube]\nServer = {old_url}\n"
+            commented.write_text(commented_orig, encoding="utf-8")
+            res3 = run_migrate(commented)
+            self.assertEqual(res3.stdout, "")
+            self.assertEqual(commented.read_text(encoding="utf-8"), commented_orig)
+            self.assertFalse(pathlib.Path(f"{commented}.omatube-bak").exists())
+
+            # 4. Also verify piped stdin execution (`bash -s` like `curl ... | bash`) evaluates past the source guard cleanly
+            # by checking the guard evaluates false when BASH_SOURCE[0] is empty or matches $0
+            piped_check = subprocess.run(
+                ["bash", "-s"],
+                input=(
+                    "set -euo pipefail\n"
+                    'if [[ -n ${BASH_SOURCE[0]:-} && ${BASH_SOURCE[0]} != "$0" ]]; then echo SOURCED; else echo MAIN; fi\n'
+                ),
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(piped_check.stdout.strip(), "MAIN")
 
 
 if __name__ == "__main__":
