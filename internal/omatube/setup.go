@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// ShareFile resolves a shared asset from the repo checkout (if running locally) or /usr/share/omatube.
+// ShareFile resolves a shared asset next to the running binary or in /usr/share/omatube.
 func ShareFile(name string) string {
 	if exe, err := os.Executable(); err == nil {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
@@ -20,14 +20,6 @@ func ShareFile(name string) string {
 		candidate := filepath.Join(filepath.Dir(filepath.Dir(exe)), "share", name)
 		if _, err := os.Stat(candidate); err == nil {
 			return candidate
-		}
-		if exe != "/usr/bin/omatube" {
-			if cwd, err := os.Getwd(); err == nil {
-				cwdCandidate := filepath.Join(cwd, "share", name)
-				if _, err := os.Stat(cwdCandidate); err == nil {
-					return cwdCandidate
-				}
-			}
 		}
 	}
 	return filepath.Join("/usr/share/omatube", name)
@@ -49,33 +41,43 @@ func OmatubeCommand() string {
 }
 
 // BackupFile copies an existing file to <name>.bak.<unix_ts>.
-func BackupFile(path string) {
+func BackupFile(path string) error {
 	info, err := os.Stat(path)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	bak := fmt.Sprintf("%s.bak.%d", path, time.Now().Unix())
 	src, err := os.Open(path)
 	if err != nil {
-		return
+		return err
 	}
 	defer src.Close()
 	dst, err := os.OpenFile(bak, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
 	if err != nil {
-		return
+		return err
 	}
-	defer dst.Close()
-	_, _ = io.Copy(dst, src)
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	return dst.Close()
 }
 
 // UpsertBlock creates or updates a delimited configuration block in path.
-func UpsertBlock(path string, begin string, end string, body string, backup bool) {
-	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+func UpsertBlock(path string, begin string, end string, body string, backup bool) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	existing := ""
 	existed := false
 	if data, err := os.ReadFile(path); err == nil {
 		existing = string(data)
 		existed = true
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	block := fmt.Sprintf("%s\n%s\n%s\n", begin, strings.TrimRight(body, " \t\r\n"), end)
 	pattern := regexp.MustCompile(`(?s)` + regexp.QuoteMeta(begin) + `\n.*?` + regexp.QuoteMeta(end) + `\n?`)
@@ -96,23 +98,31 @@ func UpsertBlock(path string, begin string, end string, body string, backup bool
 
 	if updated != existing {
 		if backup && existed {
-			BackupFile(path)
+			if err := BackupFile(path); err != nil {
+				return err
+			}
 		}
-		_ = os.WriteFile(path, []byte(updated), 0o644)
+		if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // RemoveBlock strips a delimited configuration block from path if present.
-func RemoveBlock(path string, begin string, end string, backup bool) {
+func RemoveBlock(path string, begin string, end string, backup bool) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	existing := string(data)
 	pattern := regexp.MustCompile(`(?s)\n*` + regexp.QuoteMeta(begin) + `\n.*?` + regexp.QuoteMeta(end) + `\n*`)
 	loc := pattern.FindStringIndex(existing)
 	if loc == nil {
-		return
+		return nil
 	}
 	updated := existing[:loc[0]] + "\n" + existing[loc[1]:]
 	updated = strings.Trim(updated, "\n")
@@ -121,10 +131,15 @@ func RemoveBlock(path string, begin string, end string, backup bool) {
 	}
 	if updated != existing {
 		if backup {
-			BackupFile(path)
+			if err := BackupFile(path); err != nil {
+				return err
+			}
 		}
-		_ = os.WriteFile(path, []byte(updated), 0o644)
+		if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // MaybeReloadHyprland triggers `hyprctl reload` when inside a live Hyprland session unless noReload is true.
@@ -253,7 +268,7 @@ func BuildHyprlandRule(win WindowConfig) string {
 		"end"
 }
 
-func syncSymlink(src string, dst string, backupExisting bool) {
+func syncSymlink(src string, dst string, backupExisting bool) error {
 	srcAbs, err := filepath.Abs(src)
 	if err == nil {
 		if resolved, rerr := filepath.EvalSymlinks(srcAbs); rerr == nil {
@@ -263,91 +278,121 @@ func syncSymlink(src string, dst string, backupExisting bool) {
 		srcAbs = src
 	}
 
-	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
 	info, err := os.Lstat(dst)
 	if err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			if resolved, rerr := filepath.EvalSymlinks(dst); rerr == nil && resolved == srcAbs {
-				return
+				return nil
 			}
-			_ = os.Remove(dst)
+			if err := os.Remove(dst); err != nil {
+				return err
+			}
 		} else {
 			if backupExisting {
-				BackupFile(dst)
+				if err := BackupFile(dst); err != nil {
+					return err
+				}
 			}
-			_ = os.Remove(dst)
+			if err := os.Remove(dst); err != nil {
+				return err
+			}
 		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	_ = os.Symlink(srcAbs, dst)
+	return os.Symlink(srcAbs, dst)
 }
 
-func copyFile(src string, dst string) {
+func copyFile(src string, dst string) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
-		return
+		return err
 	}
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(src); err == nil {
 		mode = info.Mode().Perm()
 	}
-	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-	_ = os.WriteFile(dst, data, mode)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, mode)
 }
 
-// CmdSetup installs user configuration, symlinks, mpv/yt-dlp/Hyprland blocks, and reloads Hyprland.
-func CmdSetup(noReload bool) int {
+func runSetup() error {
 	home := HomeDir()
 
 	cfgDst := ConfigPath()
-	if _, err := os.Stat(cfgDst); os.IsNotExist(err) {
-		copyFile(ShareFile("config.toml"), cfgDst)
+	if _, err := os.Stat(cfgDst); err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if err := copyFile(ShareFile("config.toml"), cfgDst); err != nil {
+			return err
+		}
 	}
 
 	cfg := LoadConfig()
 
-	syncSymlink(
+	if err := syncSymlink(
 		ShareFile("youtube-progress-sync.lua"),
 		filepath.Join(home, ".config", "mpv", "scripts", "youtube-progress-sync.lua"),
 		true,
-	)
+	); err != nil {
+		return err
+	}
 
 	srcIcon := ShareFile("omatube-symbolic.svg")
 	if _, err := os.Stat(srcIcon); err == nil {
-		syncSymlink(
+		if err := syncSymlink(
 			srcIcon,
 			filepath.Join(home, ".local", "share", "icons", "hicolor", "scalable", "apps", "omatube-symbolic.svg"),
 			true,
-		)
+		); err != nil {
+			return err
+		}
 	}
 
-	UpsertBlock(
-		filepath.Join(home, ".config", "mpv", "mpv.conf"),
-		"# omatube: begin",
-		"# omatube: end",
-		"save-position-on-quit=yes\nhwdec=auto-safe\nwatch-later-options-append=audio-channels",
-		false,
-	)
-	UpsertBlock(
-		filepath.Join(home, ".config", "mpv", "input.conf"),
-		"# omatube: begin",
-		"# omatube: end",
-		`Ctrl+m cycle-values audio-channels mono auto-safe; show-text "Audio channels: ${audio-channels}"`,
-		false,
-	)
-	UpsertBlock(
-		filepath.Join(home, ".config", "yt-dlp", "config"),
-		"# omatube: begin",
-		"# omatube: end",
-		"--js-runtimes node",
-		false,
-	)
-	UpsertBlock(
-		filepath.Join(home, ".config", "hypr", "hyprland.lua"),
-		"-- omatube: begin",
-		"-- omatube: end",
-		BuildHyprlandRule(cfg.Window),
-		true,
-	)
+	blocks := []struct {
+		rel    string
+		begin  string
+		end    string
+		body   string
+		backup bool
+	}{
+		{
+			rel:   filepath.Join(".config", "mpv", "mpv.conf"),
+			begin: "# omatube: begin",
+			end:   "# omatube: end",
+			body:  "save-position-on-quit=yes\nhwdec=auto-safe\nwatch-later-options-append=audio-channels",
+		},
+		{
+			rel:   filepath.Join(".config", "mpv", "input.conf"),
+			begin: "# omatube: begin",
+			end:   "# omatube: end",
+			body:  `Ctrl+m cycle-values audio-channels mono auto-safe; show-text "Audio channels: ${audio-channels}"`,
+		},
+		{
+			rel:   filepath.Join(".config", "yt-dlp", "config"),
+			begin: "# omatube: begin",
+			end:   "# omatube: end",
+			body:  "--js-runtimes node",
+		},
+		{
+			rel:    filepath.Join(".config", "hypr", "hyprland.lua"),
+			begin:  "-- omatube: begin",
+			end:    "-- omatube: end",
+			body:   BuildHyprlandRule(cfg.Window),
+			backup: true,
+		},
+	}
+	for _, b := range blocks {
+		if err := UpsertBlock(filepath.Join(home, b.rel), b.begin, b.end, b.body, b.backup); err != nil {
+			return err
+		}
+	}
 
 	cmd := OmatubeCommand()
 	var bindLines []string
@@ -362,45 +407,81 @@ func CmdSetup(noReload bool) int {
 
 	bindingsPath := filepath.Join(home, ".config", "hypr", "bindings.lua")
 	if len(bindLines) > 0 {
-		UpsertBlock(
+		if err := UpsertBlock(
 			bindingsPath,
 			"-- omatube: begin",
 			"-- omatube: end",
 			strings.Join(bindLines, "\n"),
 			true,
-		)
+		); err != nil {
+			return err
+		}
 	} else {
-		RemoveBlock(bindingsPath, "-- omatube: begin", "-- omatube: end", true)
+		if err := RemoveBlock(bindingsPath, "-- omatube: begin", "-- omatube: end", true); err != nil {
+			return err
+		}
 	}
+	return nil
+}
 
+// CmdSetup installs user configuration, symlinks, mpv/yt-dlp/Hyprland blocks, and reloads Hyprland.
+func CmdSetup(noReload bool) int {
+	if err := runSetup(); err != nil {
+		fmt.Fprintf(os.Stderr, "omatube: setup failed: %v\n", err)
+		return 1
+	}
 	MaybeReloadHyprland(noReload)
 	fmt.Println("omatube setup complete.")
 	return 0
 }
 
-// CmdRemove removes user-config integrations while preserving config.toml and local state files.
-func CmdRemove(noReload bool) int {
+func runRemove() error {
 	home := HomeDir()
 
 	dstLua := filepath.Join(home, ".config", "mpv", "scripts", "youtube-progress-sync.lua")
 	if info, err := os.Lstat(dstLua); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		if resolved, err := filepath.EvalSymlinks(dstLua); err == nil && filepath.Base(resolved) == "youtube-progress-sync.lua" {
-			_ = os.Remove(dstLua)
+			if err := os.Remove(dstLua); err != nil {
+				return err
+			}
 		}
 	}
 
 	dstIcon := filepath.Join(home, ".local", "share", "icons", "hicolor", "scalable", "apps", "omatube-symbolic.svg")
 	if info, err := os.Lstat(dstIcon); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		if resolved, err := filepath.EvalSymlinks(dstIcon); err == nil && filepath.Base(resolved) == "omatube-symbolic.svg" {
-			_ = os.Remove(dstIcon)
+			if err := os.Remove(dstIcon); err != nil {
+				return err
+			}
 		}
 	}
 
-	RemoveBlock(filepath.Join(home, ".config", "mpv", "mpv.conf"), "# omatube: begin", "# omatube: end", false)
-	RemoveBlock(filepath.Join(home, ".config", "mpv", "input.conf"), "# omatube: begin", "# omatube: end", false)
-	RemoveBlock(filepath.Join(home, ".config", "yt-dlp", "config"), "# omatube: begin", "# omatube: end", false)
-	RemoveBlock(filepath.Join(home, ".config", "hypr", "hyprland.lua"), "-- omatube: begin", "-- omatube: end", true)
-	RemoveBlock(filepath.Join(home, ".config", "hypr", "bindings.lua"), "-- omatube: begin", "-- omatube: end", true)
+	removals := []struct {
+		rel    string
+		begin  string
+		end    string
+		backup bool
+	}{
+		{filepath.Join(".config", "mpv", "mpv.conf"), "# omatube: begin", "# omatube: end", false},
+		{filepath.Join(".config", "mpv", "input.conf"), "# omatube: begin", "# omatube: end", false},
+		{filepath.Join(".config", "yt-dlp", "config"), "# omatube: begin", "# omatube: end", false},
+		{filepath.Join(".config", "hypr", "hyprland.lua"), "-- omatube: begin", "-- omatube: end", true},
+		{filepath.Join(".config", "hypr", "bindings.lua"), "-- omatube: begin", "-- omatube: end", true},
+	}
+	for _, r := range removals {
+		if err := RemoveBlock(filepath.Join(home, r.rel), r.begin, r.end, r.backup); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CmdRemove removes user-config integrations while preserving config.toml and local state files.
+func CmdRemove(noReload bool) int {
+	if err := runRemove(); err != nil {
+		fmt.Fprintf(os.Stderr, "omatube: remove failed: %v\n", err)
+		return 1
+	}
 	MaybeReloadHyprland(noReload)
 	fmt.Println("omatube configuration removed.")
 	fmt.Println(

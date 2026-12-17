@@ -129,13 +129,16 @@ step "Preflight"
 if (( ! DRY )); then
   [[ $(git branch --show-current) == main ]] || die "not on main"
 fi
-for cmd in go python3 makepkg repo-add curl; do command -v "$cmd" >/dev/null || die "missing tool: $cmd"; done
+for cmd in go python3 pacman makepkg repo-add curl; do command -v "$cmd" >/dev/null || die "missing tool: $cmd"; done
+pacman -T go >/dev/null 2>&1 || die "install Arch's go package (pacman), makepkg needs it"
 bash -n install.sh scripts/release.sh || die "shell syntax check failed"
 if command -v shellcheck >/dev/null; then shellcheck install.sh scripts/release.sh || die "shellcheck failed"; fi
 git rev-parse -q --verify "refs/tags/v$VER" >/dev/null && die "tag v$VER exists locally"
 
-CGO_ENABLED=0 go build -trimpath -o "$WORK/omatube-bin" ./cmd/omatube || die "go build failed"
-BIN_VER=$("$WORK/omatube-bin" --version)
+mkdir -p "$WORK/stage/bin"
+ln -s "$(pwd)/share" "$WORK/stage/share"
+CGO_ENABLED=0 go build -trimpath -o "$WORK/stage/bin/omatube" ./cmd/omatube || die "go build failed"
+BIN_VER=$("$WORK/stage/bin/omatube" --version)
 [[ $BIN_VER == "omatube $VER" ]] \
   || die "omatube --version is '$BIN_VER', expected 'omatube $VER' (bump via PR first)"
 grep -qx "pkgver=$VER" packaging/PKGBUILD \
@@ -168,7 +171,7 @@ fi
 
 step "Headless tests"
 t 120 go test -v ./... > "$WORK/go-test.log" 2>&1 || { cat "$WORK/go-test.log" >&2; die "go tests failed"; }
-t 120 env OMATUBE_BIN="$WORK/omatube-bin" /usr/bin/python3 tests/test_omatube.py -v > "$WORK/test.log" 2>&1 || { cat "$WORK/test.log" >&2; die "headless tests failed"; }
+t 120 env OMATUBE_BIN="$WORK/stage/bin/omatube" /usr/bin/python3 tests/test_omatube.py -v > "$WORK/test.log" 2>&1 || { cat "$WORK/test.log" >&2; die "headless tests failed"; }
 
 if (( DRY )); then
   step "[dry-run] skip tag and push; archive HEAD instead"

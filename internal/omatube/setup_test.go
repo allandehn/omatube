@@ -114,9 +114,13 @@ func TestUpsertAndRemoveBlockIdempotent(t *testing.T) {
 	if err := os.WriteFile(p, []byte("volume=80\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	UpsertBlock(p, "# omatube: begin", "# omatube: end", "line1=1\nline2=$2", false)
+	if err := UpsertBlock(p, "# omatube: begin", "# omatube: end", "line1=1\nline2=$2", false); err != nil {
+		t.Fatal(err)
+	}
 	first, _ := os.ReadFile(p)
-	UpsertBlock(p, "# omatube: begin", "# omatube: end", "line1=1\nline2=$2", false)
+	if err := UpsertBlock(p, "# omatube: begin", "# omatube: end", "line1=1\nline2=$2", false); err != nil {
+		t.Fatal(err)
+	}
 	second, _ := os.ReadFile(p)
 	if string(first) != string(second) {
 		t.Errorf("UpsertBlock not idempotent:\n%s\nvs\n%s", first, second)
@@ -124,9 +128,45 @@ func TestUpsertAndRemoveBlockIdempotent(t *testing.T) {
 	if !strings.Contains(string(first), "line2=$2") {
 		t.Errorf("$2 damaged in UpsertBlock: %s", first)
 	}
-	RemoveBlock(p, "# omatube: begin", "# omatube: end", false)
+	if err := RemoveBlock(p, "# omatube: begin", "# omatube: end", false); err != nil {
+		t.Fatal(err)
+	}
 	after, _ := os.ReadFile(p)
 	if string(after) != "volume=80\n" {
 		t.Errorf("RemoveBlock left %q, want %q", after, "volume=80\n")
+	}
+
+	// Write failure (parent path is a regular file) returns error
+	blocker := filepath.Join(tmp, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertBlock(filepath.Join(blocker, "mpv.conf"), "# b", "# e", "x", false); err == nil {
+		t.Errorf("expected error when parent path is a file")
+	}
+	if err := copyFile(filepath.Join(tmp, "missing-src"), filepath.Join(tmp, "dst")); err == nil {
+		t.Errorf("expected copyFile error on missing source")
+	}
+}
+
+func TestCmdSetupFailsOnWriteError(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	if err := os.MkdirAll(filepath.Join(tmp, ".config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Make ~/.config/mpv (and ~/.config/omatube if config.toml needs copying) fail on directory creation
+	if err := os.WriteFile(filepath.Join(tmp, ".config", "mpv"), []byte("not a dir\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := filepath.Join(tmp, ".config", "omatube")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte("[playback]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc := CmdSetup(true); rc == 0 {
+		t.Fatalf("CmdSetup returned 0 despite ~/.config/mpv being a file")
 	}
 }

@@ -85,7 +85,7 @@ The active queue (`~/.local/state/mpv/omatube-queue.json`) is strictly two level
 
 ## Implementation Milestones
 
-- **Milestone 0 — Go Core Port & Specification (v0.2.9):** Port the `bin/omatube` CLI/engine to pure-stdlib Go (`cmd/omatube`, `internal/omatube`) with full test and packaging parity alongside `SPEC.md`.
+- **Milestone 0 — Go Core Port & Specification (v0.3.0):** Port the `bin/omatube` CLI/engine to pure-stdlib Go (`cmd/omatube`, `internal/omatube`) with full test and packaging parity alongside `SPEC.md`.
 - **Milestone 1 — Console Engine:** Single-window `mpv` IPC playback controller, 2-level nested `omatube-queue.json`, `yt-dlp --flat-playlist` expansion starting at the target track, Inbox-Zero EOF auto-prune + `autoplay`, Play Now / Play Next / Queue ingest paths, and byte-size-capped Watched History archive with duration filtering.
 - **Milestone 2 — Native Quickshell Console UI:** Omarchy Quickshell panel plugin (`omatube setup` symlinked), nested breadcrumb navigation, `Del` handling (immediate for items, inline confirm for folders), `/` command palette + `/help`, and 1-keypress ambiguous playlist prompt.
 - **Milestone 3 — Polish & Keybinding Migration:** Local custom folders (`/new`), shuffle/loop state, provider-neutral keybindings with `omatube setup` conflict detection, and optional Omarchy bar Now Playing indicator.

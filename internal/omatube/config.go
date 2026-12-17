@@ -239,6 +239,9 @@ func parseTOMLSubset(src string) (map[string]map[string]any, error) {
 		if _, exists := sections[current]; !exists {
 			sections[current] = map[string]any{}
 		}
+		if _, dup := sections[current][key]; dup {
+			return nil, fmt.Errorf("line %d: duplicate key %q", lineNum, key)
+		}
 		sections[current][key] = val
 	}
 	return sections, nil
@@ -270,6 +273,12 @@ func parseTOMLValue(raw string) (any, error) {
 	}
 
 	cleanNum := strings.ReplaceAll(val, "_", "")
+	if base, prefixLen := intRadix(cleanNum); base != 10 {
+		if n, err := strconv.ParseInt(cleanNum[prefixLen:], base, 64); err == nil {
+			return int(n), nil
+		}
+		return nil, fmt.Errorf("invalid integer %q", val)
+	}
 	if n, err := strconv.Atoi(cleanNum); err == nil {
 		return n, nil
 	}
@@ -277,6 +286,19 @@ func parseTOMLValue(raw string) (any, error) {
 		return f, nil
 	}
 	return nil, fmt.Errorf("invalid value %q", val)
+}
+
+func intRadix(s string) (int, int) {
+	switch {
+	case strings.HasPrefix(s, "0x"):
+		return 16, 2
+	case strings.HasPrefix(s, "0o"):
+		return 8, 2
+	case strings.HasPrefix(s, "0b"):
+		return 2, 2
+	default:
+		return 10, 0
+	}
 }
 
 func parseTOMLBasicString(raw string) (string, error) {

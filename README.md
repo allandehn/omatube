@@ -75,7 +75,7 @@ sudo pacman -Rns omatube
 
 ## Releasing
 
-`main` is PR-protected: bump the version in `bin/omatube` and `packaging/PKGBUILD` via a PR first, merge it, pull `main`, then run:
+`main` is PR-protected: bump the version in `internal/omatube/version.go` and `packaging/PKGBUILD` via a PR first, merge it, pull `main`, then run:
 
 ```bash
 scripts/release.sh --dry-run X.Y.Z

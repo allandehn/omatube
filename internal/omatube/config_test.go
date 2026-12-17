@@ -54,4 +54,22 @@ cascade_step = 0 # zero allowed
 	if cfg.Window.CascadeStep != 32 || cfg.Window.Height != 720 {
 		t.Errorf("corrupt config should fall back to defaults, got %+v", cfg.Window)
 	}
+
+	// Duplicate key is rejected with warning and falls back to defaults
+	if err := os.WriteFile(cfgFile, []byte("[playback]\nhistory_limit = 10\nhistory_limit = 20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg = LoadConfig()
+	if cfg.Playback.HistoryLimit != 50 {
+		t.Errorf("duplicate key should fall back to default 50, got %d", cfg.Playback.HistoryLimit)
+	}
+
+	// Hex/octal/binary TOML integer literals work cleanly
+	if err := os.WriteFile(cfgFile, []byte("[window]\ncascade_step = 0x10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg = LoadConfig()
+	if cfg.Window.CascadeStep != 16 {
+		t.Errorf("hex cascade_step = %d, want 16", cfg.Window.CascadeStep)
+	}
 }

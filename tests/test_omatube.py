@@ -70,7 +70,10 @@ class TestOmatube(unittest.TestCase):
         global OMATUBE_BIN
         if not OMATUBE_BIN.is_file():
             cls._temp_bin_dir = tempfile.TemporaryDirectory()
-            built = pathlib.Path(cls._temp_bin_dir.name) / "omatube"
+            stage = pathlib.Path(cls._temp_bin_dir.name)
+            (stage / "bin").mkdir(parents=True, exist_ok=True)
+            (stage / "share").symlink_to(REPO_ROOT / "share")
+            built = stage / "bin" / "omatube"
             subprocess.run(
                 ["go", "build", "-o", str(built), "./cmd/omatube"],
                 cwd=str(REPO_ROOT),
@@ -309,6 +312,21 @@ class TestOmatube(unittest.TestCase):
             self.assertEqual(hypr_conf.read_text(encoding="utf-8"), "-- existing user config\n")
             self.assertEqual(bindings_conf.read_text(encoding="utf-8"), "-- existing bindings\n")
             self.assertEqual((home / ".config/yt-dlp/config").read_text(encoding="utf-8"), "")
+
+        # Write error during setup (~/.config/mpv is a regular file) must fail non-zero and not claim success
+        with tempfile.TemporaryDirectory() as err_tmp:
+            err_home = pathlib.Path(err_tmp)
+            (err_home / ".config").mkdir(parents=True, exist_ok=True)
+            (err_home / ".config/mpv").write_text("blocker\n", encoding="utf-8")
+            err_env = os.environ.copy()
+            err_env["HOME"] = err_tmp
+            res_fail = subprocess.run(
+                [str(OMATUBE_BIN), "setup", "--no-reload"],
+                env=err_env, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_fail.returncode, 0)
+            self.assertNotIn("omatube setup complete.", res_fail.stdout)
+            self.assertIn("setup failed", res_fail.stderr)
 
     def test_sync_disabled_in_config(self):
         with tempfile.TemporaryDirectory() as tmp:

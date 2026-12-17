@@ -21,8 +21,8 @@ var (
 )
 
 var youtubeHosts = map[string]bool{
-	"youtu.be":               true,
-	"youtube.com":            true,
+	"youtu.be":             true,
+	"youtube.com":          true,
 	"youtube-nocookie.com": true,
 }
 

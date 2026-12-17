@@ -1,6 +1,6 @@
 # Maintainer: Allan Dehn <allandehn@proton.me>
 pkgname=omatube
-pkgver=0.2.9
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Scratchpad YouTube & X mpv player with clipboard launch, local resume, and YouTube progress sync'
 arch=('x86_64')
@@ -30,11 +30,16 @@ sha256sums=('SKIP')
 build() {
   cd "$srcdir/$pkgname-$pkgver"
   mkdir -p bin
-  CGO_ENABLED=0 go build -trimpath -o bin/omatube ./cmd/omatube
+  export CGO_ENABLED=0
+  export GOCACHE="$srcdir/go-cache"
+  export GOTOOLCHAIN=local
+  go build -buildmode=pie -trimpath -mod=readonly -modcacherw -o bin/omatube ./cmd/omatube
 }
 
 check() {
   cd "$srcdir/$pkgname-$pkgver"
+  export GOCACHE="$srcdir/go-cache"
+  export GOTOOLCHAIN=local
   go test ./...
   /usr/bin/python3 "$srcdir/$pkgname-$pkgver/tests/test_omatube.py"
 }
