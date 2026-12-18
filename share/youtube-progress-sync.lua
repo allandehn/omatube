@@ -13,12 +13,24 @@ local omatube_started_at = mp.get_opt("omatube-started_at") == "yes"
 local omatube_browser = mp.get_opt("omatube-browser") or ""
 local omatube_history_url = mp.get_opt("omatube-history_url") or ""
 local omatube_history_limit = tonumber(mp.get_opt("omatube-history_limit")) or 50
+local omatube_queue_active = mp.get_opt("omatube-queue_active") == "yes"
+local omatube_bin = mp.get_opt("omatube-omatube_bin") or ""
+local omatube_ipc_socket = mp.get_opt("omatube-ipc_socket") or ""
+local omatube_node_id = mp.get_opt("omatube-node_id") or ""
+local omatube_track_id = mp.get_opt("omatube-track_id") or ""
+local omatube_playlist_pos = mp.get_opt("omatube-playlist_pos") or ""
 local initial_file_seen = false
+local pending_meta = nil
 
 local state = {
     video_id = nil,
+    file_path = nil,
     history_url = nil,
     title = nil,
+    node_id = nil,
+    track_id = nil,
+    playlist_pos = nil,
+    started_at = false,
     start_pos = nil,
     last_pos = nil,
     duration = nil,
@@ -26,6 +38,7 @@ local state = {
     notified_playing = false,
     history_loaded = false,
     history_saved_final = false,
+    queue_eof_sent = false,
     log_lines = {},
 }
 
@@ -270,8 +283,13 @@ end
 
 local function reset_state()
     state.video_id = nil
+    state.file_path = nil
     state.history_url = nil
     state.title = nil
+    state.node_id = nil
+    state.track_id = nil
+    state.playlist_pos = nil
+    state.started_at = false
     state.start_pos = nil
     state.last_pos = nil
     state.duration = nil
@@ -279,6 +297,7 @@ local function reset_state()
     state.notified_playing = false
     state.history_loaded = false
     state.history_saved_final = false
+    state.queue_eof_sent = false
     state.log_lines = {}
 end
 
@@ -428,14 +447,86 @@ local function sync_progress(reason)
     })
 end
 
+local function dispatch_queue_hook(subcmd)
+    if not omatube_queue_active or omatube_bin == "" then
+        return false
+    end
+    local target_url = state.history_url or state.file_path or mp.get_property("path") or ""
+    if target_url == "" then
+        return false
+    end
+    local pos = is_finite_number(state.last_pos) and math.max(0, state.last_pos) or 0
+    local dur = is_finite_number(state.duration) and state.duration > 0 and state.duration or 0
+    local args = {
+        omatube_bin,
+        subcmd,
+        "--url=" .. target_url,
+        "--pos=" .. string.format("%.2f", pos),
+    }
+    if dur > 0 then
+        table.insert(args, "--duration=" .. string.format("%.2f", dur))
+    end
+    if state.node_id and state.node_id ~= "" then
+        table.insert(args, "--node-id=" .. state.node_id)
+    end
+    if state.track_id and state.track_id ~= "" then
+        table.insert(args, "--track-id=" .. state.track_id)
+    end
+    if state.title and state.title ~= "" then
+        table.insert(args, "--title=" .. sanitize_title(state.title, target_url))
+    end
+    if subcmd == "--internal-on-eof" and omatube_ipc_socket ~= "" then
+        table.insert(args, "--ipc-socket=" .. omatube_ipc_socket)
+    end
+    mp.command_native({
+        name = "subprocess",
+        playback_only = false,
+        detach = true,
+        args = args,
+    })
+    return true
+end
+
+mp.register_script_message("omatube-load-meta", function(raw_json)
+    if not raw_json or raw_json == "" then
+        return
+    end
+    local parsed = utils.parse_json(raw_json)
+    if type(parsed) == "table" then
+        pending_meta = parsed
+    end
+end)
+
 mp.register_event("start-file", function()
     reset_state()
-    state.video_id = extract_video_id(mp.get_property("path"))
+    if pending_meta then
+        state.node_id = type(pending_meta.node_id) == "string" and pending_meta.node_id or ""
+        state.track_id = type(pending_meta.track_id) == "string" and pending_meta.track_id or ""
+        state.playlist_pos = type(pending_meta.playlist_pos) == "string" and pending_meta.playlist_pos or ""
+        state.started_at = pending_meta.started_at == true
+        if type(pending_meta.history_url) == "string" and pending_meta.history_url ~= "" then
+            state.history_url = pending_meta.history_url
+        end
+        if type(pending_meta.title) == "string" and pending_meta.title ~= "" then
+            state.title = pending_meta.title
+        end
+        omatube_notify_id = ""
+        pending_meta = nil
+    elseif not initial_file_seen then
+        state.node_id = omatube_node_id
+        state.track_id = omatube_track_id
+        state.playlist_pos = omatube_playlist_pos
+        state.started_at = omatube_started_at
+        if omatube_history_url ~= "" then
+            state.history_url = omatube_history_url
+        end
+    end
+
+    state.file_path = mp.get_property("path")
+    state.video_id = extract_video_id(state.file_path)
     if state.video_id then
         save_last_youtube_url(state.video_id)
         state.history_url = "https://www.youtube.com/watch?v=" .. state.video_id
-    elseif not initial_file_seen and omatube_history_url ~= "" then
-        state.history_url = omatube_history_url
     end
     initial_file_seen = true
 end)
@@ -460,7 +551,9 @@ mp.register_event("file-loaded", function()
     end
     if not state.history_loaded then
         state.history_loaded = true
-        record_history("loaded")
+        if not dispatch_queue_hook("--internal-on-progress") then
+            record_history("loaded")
+        end
     end
 
     if not omatube_notifications or state.notified_playing then
@@ -473,20 +566,21 @@ mp.register_event("file-loaded", function()
         exec_args = { "hyprctl", "dispatch", "togglespecialworkspace", special_name }
     end
 
-    local is_mid = (omatube_started_at and pos >= 1) or (not omatube_started_at and pos >= 5)
+    local is_mid = (state.started_at and pos >= 1) or (not state.started_at and pos >= 5)
+    local pl_badge = (state.playlist_pos and state.playlist_pos ~= "") and (" (" .. state.playlist_pos .. ")") or ""
 
-    local headline = "Now playing"
+    local headline = "Now playing" .. pl_badge
     local hero_image = nil
     if is_mid and has_dur then
-        local prefix = omatube_started_at and "Now playing" or "Resuming"
+        local prefix = (state.started_at and "Now playing" or "Resuming") .. pl_badge
         local left = math.max(0, dur - pos)
         headline = string.format("%s · %s (%s left)", prefix, format_pos(pos), format_duration(left))
         hero_image = write_progress_hero(pos / dur)
     elseif is_mid then
-        local prefix = omatube_started_at and "Now playing" or "Resuming"
+        local prefix = (state.started_at and "Now playing" or "Resuming") .. pl_badge
         headline = string.format("%s · %s", prefix, format_pos(pos))
     elseif has_dur then
-        headline = string.format("Now playing · %s", format_duration(dur))
+        headline = string.format("Now playing%s · %s", pl_badge, format_duration(dur))
     end
 
     send_notification(headline, title, {
@@ -604,7 +698,8 @@ local function diagnose_playback_error(log_text, file_error, browser)
 end
 
 mp.register_event("end-file", function(ev)
-    if ev and ev.reason == "error" and omatube_active then
+    local reason = ev and ev.reason or "end"
+    if reason == "error" and omatube_active then
         local combined_log = table.concat(state.log_lines, "\n")
         local disk_tail = read_log_tail(omatube_log_file, 16384)
         if disk_tail ~= "" then
@@ -620,18 +715,38 @@ mp.register_event("end-file", function(ev)
             transient = false,
             exec_args = exec_args,
         })
+        if omatube_queue_active then
+            mp.add_timeout(0.05, function()
+                if not mp.get_property("path") and not pending_meta then
+                    mp.command("quit 1")
+                end
+            end)
+        end
     end
+
+    if reason == "eof" and omatube_queue_active and omatube_bin ~= "" and not state.queue_eof_sent then
+        state.queue_eof_sent = true
+        state.history_saved_final = true
+        sync_progress("eof")
+        dispatch_queue_hook("--internal-on-eof")
+        return
+    end
+
     if state.history_loaded and not state.history_saved_final then
         state.history_saved_final = true
-        record_history(ev and ev.reason or "end")
+        if not dispatch_queue_hook("--internal-on-progress") then
+            record_history(reason)
+        end
     end
-    sync_progress(ev and ev.reason or "end")
+    sync_progress(reason)
 end)
 
 mp.register_event("shutdown", function()
     if state.history_loaded and not state.history_saved_final then
         state.history_saved_final = true
-        record_history("quit")
+        if not dispatch_queue_hook("--internal-on-progress") then
+            record_history("quit")
+        end
     end
     sync_progress("quit")
 end)

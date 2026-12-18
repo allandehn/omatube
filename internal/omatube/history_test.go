@@ -113,3 +113,63 @@ func TestLoadHistoryLimitsAndCorruptJSON(t *testing.T) {
 		t.Errorf("LoadHistory(2) = %+v, want [One Two]", got)
 	}
 }
+
+func TestRecordHistoryByteCapAndClearOlderThan(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+
+	base := 1_700_000_000.0
+	entries := []struct {
+		url      string
+		title    string
+		playedAt float64
+	}{
+		{"https://www.youtube.com/watch?v=11111111111", "Old One " + strings.Repeat("x", 80), base - 10*86400},
+		{"https://www.youtube.com/watch?v=22222222222", "Recent Two " + strings.Repeat("y", 80), base - 2*86400},
+		{"https://www.youtube.com/watch?v=33333333333", "Newest Three " + strings.Repeat("z", 80), base - 60},
+	}
+	for _, e := range entries {
+		if err := RecordHistoryEntry(HistoryEntry{
+			URL:      e.url,
+			Title:    e.title,
+			Pos:      30,
+			PlayedAt: e.playedAt,
+			Source:   "youtube",
+		}, 50, 1024*1024); err != nil {
+			t.Fatalf("RecordHistoryEntry failed: %v", err)
+		}
+	}
+
+	// Age prune dry-run should report 1 old entry without deleting it.
+	week, _ := ParseAgeDuration("1w")
+	rmDry, remDry := ClearHistoryOlderThan(week, true, &base)
+	if rmDry != 1 || remDry != 2 {
+		t.Fatalf("dry ClearHistoryOlderThan(1w) = (%d, %d), want (1, 2)", rmDry, remDry)
+	}
+	if len(LoadHistory(nil, false)) != 3 {
+		t.Fatalf("expected 3 entries after dry-run")
+	}
+
+	rmReal, remReal := ClearHistoryOlderThan(week, false, &base)
+	if rmReal != 1 || remReal != 2 {
+		t.Fatalf("real ClearHistoryOlderThan(1w) = (%d, %d), want (1, 2)", rmReal, remReal)
+	}
+	if got := LoadHistory(nil, false); len(got) != 2 {
+		t.Fatalf("expected 2 entries after age prune, got %d", len(got))
+	}
+
+	// Enforce a tight byte cap (~260 bytes, fits only ~1 entry).
+	if err := RecordHistoryEntry(HistoryEntry{
+		URL:      "https://www.youtube.com/watch?v=44444444444",
+		Title:    "Tight Cap",
+		Pos:      10,
+		PlayedAt: base,
+		Source:   "youtube",
+	}, 50, 260); err != nil {
+		t.Fatalf("RecordHistoryEntry(260B) failed: %v", err)
+	}
+	gotCap := LoadHistory(nil, false)
+	if len(gotCap) != 1 || gotCap[0].Title != "Tight Cap" {
+		t.Fatalf("expected byte-size cap to keep only newest entry, got %+v", gotCap)
+	}
+}

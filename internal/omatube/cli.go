@@ -1,6 +1,8 @@
 package omatube
 
 import (
+	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,14 +18,17 @@ func PrintHelp() {
 	fmt.Print(
 		fmt.Sprintf("omatube %s - Scratchpad YouTube & X mpv launcher\n\n", Version) +
 			"Usage:\n" +
-			"  omatube [--mono|--stereo] [--player-client CLIENT] [--dry-run] [URL]\n" +
-			"                                                     Play clipboard URL in mpv\n" +
+			"  omatube [--queue|--play-next] [--playlist|--single] [--mono|--stereo] [--player-client CLIENT] [--dry-run] [URL]\n" +
+			"                                                     Play (or queue) clipboard/argument URL in mpv\n" +
 			"  omatube --resume-last [--mono|--stereo] [--player-client CLIENT] [--dry-run]\n" +
 			"                                                     Resume last video, or pick from history if multiple exist\n" +
 			"  omatube --history [--print] [--mono|--stereo] [--player-client CLIENT] [--dry-run]\n" +
 			"                                                     Always open playback history picker (or --print list)\n" +
 			"  omatube --history-remove [--dry-run]               Remove entries from history (keeps saved progress)\n" +
-			"  omatube --history-clear [--dry-run]                Clear all history entries (keeps saved progress)\n" +
+			"  omatube --history-clear [AGE] [--dry-run]          Clear all history (or entries older than AGE, e.g. 1w, 7d, 24h)\n" +
+			"  omatube queue <list|status|play|remove|clear [--dry-run]|next|prev> [ARGS]\n" +
+			"                                                     Inspect or control the active playback queue\n" +
+			"  omatube history list [--json]                      List watched history entries\n" +
 			"  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n" +
 			"  omatube remove [--no-reload]                       Remove omatube user configuration\n" +
 			"  omatube --version                                  Show version\n" +
@@ -51,6 +56,577 @@ func hasWhitespace(s string) bool {
 	return false
 }
 
+func selfExecutable() string {
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		return exe
+	}
+	return "omatube"
+}
+
+func resolveHistoryMaxBytes(playback PlaybackConfig) int64 {
+	n, err := ParseByteSize(playback.HistoryMaxSize)
+	if err != nil {
+		return 10 * 1024 * 1024
+	}
+	return n
+}
+
+func printJSON(v any) int {
+	enc, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "omatube: json error: %v\n", err)
+		return 1
+	}
+	fmt.Println(string(enc))
+	return 0
+}
+
+func spawnPlaylistExpander(nodeID, playlistURL, initialVideoID string) {
+	args := []string{
+		"--internal-expand-playlist",
+		"--node-id=" + nodeID,
+		"--playlist-url=" + playlistURL,
+	}
+	if initialVideoID != "" {
+		args = append(args, "--initial-video="+initialVideoID)
+	}
+	cmd := exec.Command(selfExecutable(), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	_ = cmd.Start()
+}
+
+func buildMpvCommand(
+	target QueueTarget,
+	cfg Config,
+	cliAudio string,
+	cliPlayerClient *string,
+	startSec *float64,
+	explicitStart bool,
+	loadingMessage string,
+	dryRun bool,
+) ([]string, string) {
+	playback := cfg.Playback
+	sockDir := IPCDir()
+	logFile := MpvLogPath()
+	notifyID := ""
+	if !dryRun {
+		_ = os.MkdirAll(sockDir, 0o755)
+		CleanupStaleHeroIcons(sockDir, 60*time.Second)
+		_ = os.MkdirAll(filepath.Dir(logFile), 0o755)
+		if playback.Notifications {
+			notifyID = Notify("Omatube", loadingMessage, "low", true, "", true, nil)
+		}
+	}
+	ipcSock := filepath.Join(sockDir, fmt.Sprintf("mpv-%d.sock", os.Getpid()))
+	resolvedBrowser := ResolveBrowser(playback.Browser)
+	notifVal := "no"
+	if playback.Notifications {
+		notifVal = "yes"
+	}
+
+	mpvCmd := []string{
+		"mpv",
+		"--wayland-app-id=" + AppID,
+		"--input-ipc-server=" + ipcSock,
+		"--force-window=immediate",
+	}
+	if playback.SingleInstance {
+		mpvCmd = append(mpvCmd, "--idle=yes")
+	}
+	mpvCmd = append(mpvCmd,
+		"--log-file="+logFile,
+		"--script-opts-append=omatube-active=yes",
+		"--script-opts-append=omatube-log_file="+logFile,
+		"--script-opts-append=omatube-notifications="+notifVal,
+		"--script-opts-append=omatube-workspace="+cfg.Window.Workspace,
+		"--script-opts-append=omatube-runtime_dir="+sockDir,
+		fmt.Sprintf("--script-opts-append=omatube-history_limit=%d", playback.HistoryLimit),
+	)
+	if playback.SingleInstance {
+		mpvCmd = append(mpvCmd,
+			"--script-opts-append=omatube-queue_active=yes",
+			"--script-opts-append=omatube-omatube_bin="+selfExecutable(),
+			"--script-opts-append=omatube-ipc_socket="+ipcSock,
+		)
+		if target.NodeID != "" {
+			mpvCmd = append(mpvCmd, "--script-opts-append=omatube-node_id="+target.NodeID)
+		}
+		if target.TrackID != "" {
+			mpvCmd = append(mpvCmd, "--script-opts-append=omatube-track_id="+target.TrackID)
+		}
+		if target.PlaylistLen > 0 && target.PlaylistIdx > 0 {
+			mpvCmd = append(mpvCmd, fmt.Sprintf("--script-opts-append=omatube-playlist_pos=%d/%d", target.PlaylistIdx, target.PlaylistLen))
+		}
+	}
+
+	if IsResumableURL(target.URL) && !strings.Contains(target.URL, ",") {
+		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-history_url="+target.URL)
+	}
+	if resolvedBrowser != "" {
+		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-browser="+resolvedBrowser)
+	}
+	if notifyID != "" {
+		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-notify_id="+notifyID)
+	}
+	if explicitStart {
+		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-started_at=yes")
+	}
+
+	for _, part := range YtdlRawOptionsParts(target.URL, playback, cliPlayerClient) {
+		mpvCmd = append(mpvCmd, "--ytdl-raw-options-append="+part)
+	}
+
+	if audioCh := ResolveAudioChannels(cliAudio, playback.Audio, target.URL); audioCh != "" {
+		mpvCmd = append(mpvCmd, "--audio-channels="+audioCh)
+	}
+
+	if startSec != nil {
+		mpvCmd = append(mpvCmd, "--start="+formatFloatCompact(*startSec))
+	} else if WatchLaterStart(target.URL) == nil && target.Pos > 0 {
+		mpvCmd = append(mpvCmd, "--start="+formatFloatCompact(target.Pos))
+	}
+	mpvCmd = append(mpvCmd, target.URL)
+	return mpvCmd, ipcSock
+}
+
+func execMpvProcess(mpvCmd []string) int {
+	if uwsmPath, err := exec.LookPath("uwsm-app"); err == nil {
+		execArgs := append([]string{"uwsm-app", "--"}, mpvCmd...)
+		if err := syscall.Exec(uwsmPath, execArgs, os.Environ()); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: exec uwsm-app: %v\n", err)
+			return 1
+		}
+	}
+	mpvPath, err := exec.LookPath("mpv")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "omatube: mpv not found: %v\n", err)
+		return 127
+	}
+	if err := syscall.Exec(mpvPath, mpvCmd, os.Environ()); err != nil {
+		fmt.Fprintf(os.Stderr, "omatube: exec mpv: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func playTarget(
+	target QueueTarget,
+	cfg Config,
+	cliAudio string,
+	cliPlayerClient *string,
+	startSec *float64,
+	explicitStart bool,
+	loadingMessage string,
+	dryRun bool,
+) int {
+	if cfg.Playback.SingleInstance && !dryRun {
+		if sock := FindActiveSocket(); sock != "" {
+			if cfg.Playback.Notifications {
+				CleanupStaleHeroIcons(IPCDir(), 60*time.Second)
+			}
+			if err := LoadIntoRunningMpv(sock, target, cfg, cliAudio, cliPlayerClient, startSec); err == nil {
+				return 0
+			}
+		}
+	}
+
+	if !cfg.Playback.SingleInstance && !dryRun && cfg.Playback.PauseExisting {
+		PauseRunningInstances()
+	}
+
+	mpvCmd, _ := buildMpvCommand(target, cfg, cliAudio, cliPlayerClient, startSec, explicitStart, loadingMessage, dryRun)
+	if dryRun {
+		quoted := make([]string, len(mpvCmd))
+		for i, a := range mpvCmd {
+			quoted[i] = ShellQuote(a)
+		}
+		fmt.Println(strings.Join(quoted, " "))
+		return 0
+	}
+	return execMpvProcess(mpvCmd)
+}
+
+func cmdQueue(args []string) int {
+	if len(args) == 0 {
+		PrintHelp()
+		return 2
+	}
+	cfg := LoadConfig()
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		jsonOut := containsFlag(rest, "--json")
+		q := LoadQueue()
+		EnrichQueueFromWatchLater(&q)
+		if jsonOut {
+			return printJSON(q)
+		}
+		if len(q.Nodes) == 0 {
+			fmt.Println("Queue is empty.")
+			return 0
+		}
+		for i, n := range q.Nodes {
+			activeMark := " "
+			if n.ID == q.ActiveNodeID {
+				activeMark = "▶"
+			}
+			if n.Kind == "playlist" {
+				exp := ""
+				if n.Expanding {
+					exp = " [expanding…]"
+				}
+				fmt.Printf("%s [%d] %s (%d tracks)%s  (id=%s)\n", activeMark, i+1, n.Title, len(n.Items), exp, n.ID)
+				for j, tr := range n.Items {
+					tMark := " "
+					if n.ID == q.ActiveNodeID && tr.ID == q.ActiveTrackID {
+						tMark = "▶"
+					}
+					fmt.Printf("    %s %d/%d %s  (id=%s)\n", tMark, j+1, len(n.Items), tr.Title, tr.ID)
+				}
+			} else {
+				fmt.Printf("%s [%d] %s  (id=%s)\n", activeMark, i+1, n.Title, n.ID)
+			}
+		}
+		return 0
+
+	case "status":
+		jsonOut := containsFlag(rest, "--json")
+		q := LoadQueue()
+		sock := FindActiveSocket()
+		player := QueryMpvStatus(sock)
+		status := map[string]any{
+			"active_node_id":  q.ActiveNodeID,
+			"active_track_id": q.ActiveTrackID,
+			"queue_count":     len(q.Nodes),
+			"player":          player,
+		}
+		if jsonOut {
+			return printJSON(status)
+		}
+		running, _ := player["running"].(bool)
+		fmt.Printf("Queue items: %d | Active node: %s | Player running: %v\n", len(q.Nodes), q.ActiveNodeID, running)
+		return 0
+
+	case "play":
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "omatube: queue play requires <node_id> [track_id]")
+			return 2
+		}
+		nodeID := rest[0]
+		trackID := ""
+		if len(rest) > 1 {
+			trackID = rest[1]
+		}
+		var target QueueTarget
+		var found bool
+		if _, err := UpdateQueueLocked(func(q *QueueState) error {
+			target, found = SelectTarget(q, nodeID, trackID)
+			if !found {
+				return fmt.Errorf("queue item not found: %s", nodeID)
+			}
+			return nil
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: %v\n", err)
+			return 1
+		}
+		return playTarget(target, cfg, "", nil, nil, false, "Loading queued video…", false)
+
+	case "remove":
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "omatube: queue remove requires <node_id> [track_id]")
+			return 2
+		}
+		nodeID := rest[0]
+		trackID := ""
+		if len(rest) > 1 {
+			trackID = rest[1]
+		}
+		var wasPlaying bool
+		var nextTarget *QueueTarget
+		var deleted bool
+		if _, err := UpdateQueueLocked(func(q *QueueState) error {
+			wasPlaying = q.ActiveNodeID == nodeID && (trackID == "" || q.ActiveTrackID == trackID)
+			deleted = DeleteQueueItem(q, nodeID, trackID)
+			if !deleted {
+				return fmt.Errorf("queue item not found: %s", nodeID)
+			}
+			if wasPlaying && len(q.Nodes) > 0 {
+				if q.ActiveNodeID != "" {
+					if idx := findNodeIndex(q, q.ActiveNodeID); idx >= 0 {
+						if t, ok := targetForNode(q.Nodes[idx]); ok {
+							q.ActiveNodeID = t.NodeID
+							q.ActiveTrackID = t.TrackID
+							nextTarget = &t
+							return nil
+						}
+					}
+				}
+				if t, ok := targetForNode(q.Nodes[0]); ok {
+					q.ActiveNodeID = t.NodeID
+					q.ActiveTrackID = t.TrackID
+					nextTarget = &t
+				}
+			}
+			return nil
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: %v\n", err)
+			return 1
+		}
+		if wasPlaying {
+			if sock := FindActiveSocket(); sock != "" {
+				if nextTarget != nil && cfg.Playback.Autoplay {
+					_ = LoadIntoRunningMpv(sock, *nextTarget, cfg, "", nil, nil)
+				} else if nextTarget == nil {
+					_ = QuitMpv(sock)
+				}
+			}
+		}
+		return 0
+
+	case "clear":
+		dryRun := containsFlag(rest, "--dry-run")
+		if dryRun {
+			q := LoadQueue()
+			if len(q.Nodes) == 0 {
+				fmt.Println("DRY RUN: Queue is already empty.")
+				return 0
+			}
+			noun := "items"
+			if len(q.Nodes) == 1 {
+				noun = "item"
+			}
+			fmt.Printf("DRY RUN: would clear %d queue %s (keeping watch_later and history):\n", len(q.Nodes), noun)
+			for _, n := range q.Nodes {
+				if n.Kind == "playlist" {
+					fmt.Printf("  [playlist] %s (%d tracks)\n", n.Title, len(n.Items))
+				} else {
+					fmt.Printf("  %s\n", n.Title)
+				}
+			}
+			return 0
+		}
+		if _, err := UpdateQueueLocked(func(q *QueueState) error {
+			q.Nodes = []QueueNode{}
+			q.ActiveNodeID = ""
+			q.ActiveTrackID = ""
+			return nil
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: %v\n", err)
+			return 1
+		}
+		if sock := FindActiveSocket(); sock != "" {
+			_ = QuitMpv(sock)
+		}
+		fmt.Println("Cleared playback queue.")
+		return 0
+
+	case "next", "prev":
+		var target QueueTarget
+		var ok bool
+		_, err := UpdateQueueLocked(func(q *QueueState) error {
+			if sub == "next" {
+				target, ok = NextTarget(q)
+			} else {
+				target, ok = PrevTarget(q)
+			}
+			if !ok {
+				return fmt.Errorf("no %s item in queue", sub)
+			}
+			return nil
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: %v\n", err)
+			return 1
+		}
+		return playTarget(target, cfg, "", nil, nil, false, "Loading queued video…", false)
+
+	default:
+		fmt.Fprintf(os.Stderr, "omatube: unknown queue subcommand %q\n", sub)
+		return 2
+	}
+}
+
+func cmdHistoryList(args []string) int {
+	cfg := LoadConfig()
+	limit := cfg.Playback.HistoryLimit
+	entries := LoadHistory(&limit, false)
+	if containsFlag(args, "--json") {
+		if entries == nil {
+			entries = []HistoryEntry{}
+		}
+		return printJSON(entries)
+	}
+	if len(entries) == 0 {
+		fmt.Println("No playback history found.")
+		return 0
+	}
+	for _, r := range BuildHistoryMenuRows(entries, nil) {
+		fmt.Printf("%s  %s — %s\n", r.Glyph, r.Label, r.Subtext)
+	}
+	return 0
+}
+
+func cmdInternalHook(mode string, args []string) int {
+	fs := flag.NewFlagSet(mode, flag.ContinueOnError)
+	rawURL := fs.String("url", "", "")
+	pos := fs.Float64("pos", 0, "")
+	dur := fs.Float64("duration", 0, "")
+	nodeID := fs.String("node-id", "", "")
+	trackID := fs.String("track-id", "", "")
+	title := fs.String("title", "", "")
+	ipcSock := fs.String("ipc-socket", "", "")
+	playlistURL := fs.String("playlist-url", "", "")
+	initialVideo := fs.String("initial-video", "", "")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	cfg := LoadConfig()
+	maxBytes := resolveHistoryMaxBytes(cfg.Playback)
+
+	switch mode {
+	case "--internal-expand-playlist":
+		parsed := ClassifyURL(*playlistURL)
+		if parsed.PlaylistURL == "" {
+			parsed.PlaylistURL = *playlistURL
+		}
+		if *nodeID == "" || parsed.PlaylistURL == "" {
+			return 2
+		}
+		if err := ExpandPlaylistNode(*nodeID, parsed, *initialVideo, cfg); err != nil {
+			return 1
+		}
+		return 0
+
+	case "--internal-on-progress":
+		var durPtr *float64
+		if *dur > 0 {
+			d := *dur
+			durPtr = &d
+		}
+		_, _ = UpdateQueueLocked(func(q *QueueState) error {
+			UpdateProgress(q, *nodeID, *trackID, *rawURL, *title, *pos, durPtr)
+			return nil
+		})
+		finished := durPtr != nil && *durPtr > 30 && *pos >= (*durPtr-10)
+		histPos := *pos
+		if finished && durPtr != nil {
+			histPos = *durPtr
+		}
+		_ = RecordHistoryEntry(HistoryEntry{
+			URL:      *rawURL,
+			Title:    *title,
+			Pos:      histPos,
+			Duration: durPtr,
+			Finished: finished,
+			PlayedAt: nowUnixFloat(),
+		}, cfg.Playback.HistoryLimit, maxBytes)
+		return 0
+
+	case "--internal-on-eof":
+		var durPtr *float64
+		if *dur > 0 {
+			d := *dur
+			durPtr = &d
+		}
+		histPos := *pos
+		if durPtr != nil {
+			histPos = *durPtr
+		}
+		_ = RecordHistoryEntry(HistoryEntry{
+			URL:      *rawURL,
+			Title:    *title,
+			Pos:      histPos,
+			Duration: durPtr,
+			Finished: true,
+			PlayedAt: nowUnixFloat(),
+		}, cfg.Playback.HistoryLimit, maxBytes)
+
+		var nextTarget *QueueTarget
+		var removed bool
+		_, _ = UpdateQueueLocked(func(q *QueueState) error {
+			removed, nextTarget = CompleteTrack(q, *nodeID, *trackID, *rawURL)
+			return nil
+		})
+		_ = removed
+		if *ipcSock != "" && cfg.Playback.Autoplay {
+			if nextTarget != nil {
+				_ = LoadIntoRunningMpv(*ipcSock, *nextTarget, cfg, "", nil, nil)
+			} else {
+				_ = QuitMpv(*ipcSock)
+			}
+		}
+		return 0
+	}
+	return 2
+}
+
+func handleClearHistoryCommand(clearAge string, dryRun bool, notifications bool) int {
+	if clearAge != "" {
+		age, err := ParseAgeDuration(clearAge)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: invalid history age %q: %v\n", clearAge, err)
+			return 2
+		}
+		removed, remaining := ClearHistoryOlderThan(age, dryRun, nil)
+		noun := "entries"
+		if removed == 1 {
+			noun = "entry"
+		}
+		if dryRun {
+			fmt.Printf("DRY RUN: would remove %d %s older than %s (%d remaining, watch_later progress kept)\n", removed, noun, clearAge, remaining)
+			return 0
+		}
+		msg := fmt.Sprintf("Removed %d history %s older than %s (%d remaining)", removed, noun, clearAge, remaining)
+		if removed == 0 {
+			msg = fmt.Sprintf("No playback history entries older than %s.", clearAge)
+		}
+		fmt.Println(msg)
+		if notifications && removed > 0 {
+			Notify("Omatube", msg, "low", true, "", false, nil)
+		}
+		return 0
+	}
+
+	count, files := ClearHistory(dryRun)
+	if len(files) == 0 {
+		if dryRun {
+			fmt.Println("DRY RUN: No playback history to clear")
+		} else {
+			fmt.Println("No playback history to clear.")
+		}
+		return 0
+	}
+	noun := "items"
+	if count == 1 {
+		noun = "item"
+	}
+	if dryRun {
+		if count > 0 {
+			fmt.Printf("DRY RUN: would clear %d %s from history (keeping watch_later progress):\n", count, noun)
+		} else {
+			fmt.Println("DRY RUN: would remove playback history files (keeping watch_later progress):")
+		}
+		for _, fpath := range files {
+			fmt.Printf("  %s\n", fpath)
+		}
+		return 0
+	}
+	var msg string
+	if count > 0 {
+		msg = fmt.Sprintf("Cleared %d %s from history (watch_later progress kept)", count, noun)
+	} else {
+		msg = "Cleared playback history files (watch_later progress kept)"
+	}
+	fmt.Println(msg)
+	if notifications {
+		Notify("Omatube", msg, "low", true, "", false, nil)
+	}
+	return 0
+}
+
 // Main is the CLI entry point for omatube.
 func Main(args []string) int {
 	if len(args) > 0 {
@@ -65,6 +641,16 @@ func Main(args []string) int {
 			return CmdSetup(containsFlag(args[1:], "--no-reload"))
 		case "remove":
 			return CmdRemove(containsFlag(args[1:], "--no-reload"))
+		case "queue":
+			return cmdQueue(args[1:])
+		case "history":
+			if len(args) > 1 && args[1] == "list" {
+				return cmdHistoryList(args[2:])
+			}
+			fmt.Fprintln(os.Stderr, "omatube: usage: omatube history list [--json]")
+			return 2
+		case "--internal-on-progress", "--internal-on-eof", "--internal-expand-playlist":
+			return cmdInternalHook(args[0], args[1:])
 		}
 	}
 
@@ -73,7 +659,12 @@ func Main(args []string) int {
 	showHistory := false
 	removeHistory := false
 	clearHistoryFlag := false
+	clearHistoryAge := ""
 	printHistory := false
+	queueFlag := false
+	playNextFlag := false
+	forcePlaylist := false
+	forceSingle := false
 	cliAudio := ""
 	var cliPlayerClient *string
 	var positional []string
@@ -91,8 +682,23 @@ func Main(args []string) int {
 			removeHistory = true
 		case arg == "--history-clear":
 			clearHistoryFlag = true
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+				clearHistoryAge = args[i]
+			}
+		case strings.HasPrefix(arg, "--history-clear="):
+			clearHistoryFlag = true
+			clearHistoryAge = strings.SplitN(arg, "=", 2)[1]
 		case arg == "--print":
 			printHistory = true
+		case arg == "--queue":
+			queueFlag = true
+		case arg == "--play-next":
+			playNextFlag = true
+		case arg == "--playlist":
+			forcePlaylist = true
+		case arg == "--single":
+			forceSingle = true
 		case arg == "--mono":
 			cliAudio = "mono"
 		case arg == "--stereo":
@@ -117,45 +723,9 @@ func Main(args []string) int {
 	playback := cfg.Playback
 	historyLimit := playback.HistoryLimit
 	notificationsEnabled := playback.Notifications
-	explicitStart := false
-	loadingMessage := "Loading video…"
 
 	if clearHistoryFlag {
-		count, files := ClearHistory(dryRun)
-		if len(files) == 0 {
-			if dryRun {
-				fmt.Println("DRY RUN: No playback history to clear")
-			} else {
-				fmt.Println("No playback history to clear.")
-			}
-			return 0
-		}
-		noun := "items"
-		if count == 1 {
-			noun = "item"
-		}
-		if dryRun {
-			if count > 0 {
-				fmt.Printf("DRY RUN: would clear %d %s from history (keeping watch_later progress):\n", count, noun)
-			} else {
-				fmt.Println("DRY RUN: would remove playback history files (keeping watch_later progress):")
-			}
-			for _, fpath := range files {
-				fmt.Printf("  %s\n", fpath)
-			}
-			return 0
-		}
-		var msg string
-		if count > 0 {
-			msg = fmt.Sprintf("Cleared %d %s from history (watch_later progress kept)", count, noun)
-		} else {
-			msg = "Cleared playback history files (watch_later progress kept)"
-		}
-		fmt.Println(msg)
-		if notificationsEnabled {
-			Notify("Omatube", msg, "low", true, "", false, nil)
-		}
-		return 0
+		return handleClearHistoryCommand(clearHistoryAge, dryRun, notificationsEnabled)
 	}
 
 	if removeHistory {
@@ -177,9 +747,6 @@ func Main(args []string) int {
 		toRemove := PickHistoryRemovals(entries, nil)
 		return ApplyHistoryRemovals(entries, toRemove, dryRun, notificationsEnabled)
 	}
-
-	var canonicalURL string
-	var startSec *float64
 
 	if showHistory || resumeLast {
 		entries := LoadHistory(&historyLimit, historyLimit > 0 || resumeLast)
@@ -212,8 +779,9 @@ func Main(args []string) int {
 		}
 
 		var chosen *HistoryEntry
+		loadingMessage := "Loading video…"
 		if !showHistory && len(entries) == 1 {
-			if !dryRun && WindowIsRunning() {
+			if !playback.SingleInstance && !dryRun && WindowIsRunning() {
 				Notify("Omatube", "Already open on Scratchpad (Super+S)", "low", true, "", false, nil)
 				return 0
 			}
@@ -230,11 +798,9 @@ func Main(args []string) int {
 				return 0
 			}
 			chosen = picked.Entry
-			loadingMessage = "Loading video…"
 		}
 
-		var valid bool
-		canonicalURL, valid = ValidateHistoryURL(chosen.URL)
+		canonURL, valid := ValidateHistoryURL(chosen.URL)
 		if !valid {
 			if dryRun {
 				fmt.Println("IGNORED: History entry does not contain a valid YouTube or X URL")
@@ -244,6 +810,7 @@ func Main(args []string) int {
 			return 0
 		}
 
+		var startSec *float64
 		if chosen.HasWatchLater {
 			startSec = nil
 			if loadingMessage == "Loading video…" {
@@ -255,141 +822,241 @@ func Main(args []string) int {
 			if loadingMessage == "Loading video…" {
 				loadingMessage = "Resuming video…"
 			}
-		} else {
-			startSec = nil
 		}
 
+		parsed := ClassifyURL(canonURL)
+		target := QueueTarget{
+			URL:    canonURL,
+			Title:  chosen.Title,
+			Source: parsed.Provider,
+		}
 		if !dryRun {
-			if playback.PauseExisting {
-				PauseRunningInstances()
+			if IsResumableURL(canonURL) {
+				SaveLastYouTubeURL(canonURL)
 			}
-			if IsResumableURL(canonicalURL) {
-				SaveLastYouTubeURL(canonicalURL)
+			if playback.SingleInstance {
+				_, _ = UpdateQueueLocked(func(q *QueueState) error {
+					t, ok := IngestVideo(q, InsertPlayNow, parsed, chosen.Title)
+					if ok {
+						target = t
+					}
+					return nil
+				})
 			}
 		}
+		return playTarget(target, cfg, cliAudio, cliPlayerClient, startSec, false, loadingMessage, dryRun)
+	}
+
+	raw := ""
+	if len(positional) > 0 {
+		raw = positional[0]
 	} else {
-		raw := ""
-		if len(positional) > 0 {
-			raw = positional[0]
+		raw = ReadClipboard()
+	}
+	u := strings.TrimSpace(raw)
+	if strings.HasPrefix(u, "<") && strings.HasSuffix(u, ">") && len(u) >= 2 {
+		u = strings.TrimSpace(u[1 : len(u)-1])
+	}
+
+	if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) || hasWhitespace(u) {
+		if dryRun {
+			fmt.Println("IGNORED: Clipboard does not contain a URL")
 		} else {
-			raw = ReadClipboard()
+			Notify("mpv clipboard", "Clipboard does not contain a URL", "low", true, "", false, nil)
 		}
-		u := strings.TrimSpace(raw)
-		if strings.HasPrefix(u, "<") && strings.HasSuffix(u, ">") && len(u) >= 2 {
-			u = strings.TrimSpace(u[1 : len(u)-1])
-		}
-
-		if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) || hasWhitespace(u) {
-			if dryRun {
-				fmt.Println("IGNORED: Clipboard does not contain a URL")
-			} else {
-				Notify("mpv clipboard", "Clipboard does not contain a URL", "low", true, "", false, nil)
-			}
-			return 0
-		}
-
-		canonicalURL, startSec = NormalizeURL(u)
-		explicitStart = startSec != nil && *startSec > 0
-		if !dryRun {
-			if playback.PauseExisting {
-				PauseRunningInstances()
-			}
-			if IsResumableURL(canonicalURL) {
-				SaveLastYouTubeURL(canonicalURL)
-			}
-		}
-	}
-
-	sockDir := IPCDir()
-	logFile := MpvLogPath()
-	notifyID := ""
-	if !dryRun {
-		_ = os.MkdirAll(sockDir, 0o755)
-		CleanupStaleHeroIcons(sockDir, 60*time.Second)
-		_ = os.MkdirAll(filepath.Dir(logFile), 0o755)
-		if notificationsEnabled {
-			notifyID = Notify("Omatube", loadingMessage, "low", true, "", true, nil)
-		}
-	}
-	ipcSock := filepath.Join(sockDir, fmt.Sprintf("mpv-%d.sock", os.Getpid()))
-
-	resolvedBrowser := ResolveBrowser(playback.Browser)
-	notifVal := "no"
-	if notificationsEnabled {
-		notifVal = "yes"
-	}
-
-	mpvCmd := []string{
-		"mpv",
-		"--wayland-app-id=" + AppID,
-		"--input-ipc-server=" + ipcSock,
-		"--force-window=immediate",
-		"--log-file=" + logFile,
-		"--script-opts-append=omatube-active=yes",
-		"--script-opts-append=omatube-log_file=" + logFile,
-		"--script-opts-append=omatube-notifications=" + notifVal,
-		"--script-opts-append=omatube-workspace=" + cfg.Window.Workspace,
-		"--script-opts-append=omatube-runtime_dir=" + sockDir,
-		fmt.Sprintf("--script-opts-append=omatube-history_limit=%d", historyLimit),
-	}
-	if IsResumableURL(canonicalURL) && !strings.Contains(canonicalURL, ",") {
-		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-history_url="+canonicalURL)
-	}
-	if resolvedBrowser != "" {
-		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-browser="+resolvedBrowser)
-	}
-	if notifyID != "" {
-		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-notify_id="+notifyID)
-	}
-	if explicitStart {
-		mpvCmd = append(mpvCmd, "--script-opts-append=omatube-started_at=yes")
-	}
-
-	if IsYouTubeURL(canonicalURL) {
-		if cookieSpec := CookiesFromBrowserSpec(playback, "use_cookies"); cookieSpec != "" {
-			mpvCmd = append(mpvCmd, "--ytdl-raw-options-append=cookies-from-browser="+cookieSpec)
-		}
-		if playerClient := YouTubePlayerClient(cliPlayerClient, playback); playerClient != "" {
-			mpvCmd = append(mpvCmd, "--ytdl-raw-options-append=extractor-args=youtube:player_client="+playerClient)
-		}
-	} else if IsXURL(canonicalURL) {
-		if cookieSpec := CookiesFromBrowserSpec(playback, "x_cookies"); cookieSpec != "" {
-			mpvCmd = append(mpvCmd, "--ytdl-raw-options-append=cookies-from-browser="+cookieSpec)
-		}
-	}
-
-	if audioCh := ResolveAudioChannels(cliAudio, playback.Audio, canonicalURL); audioCh != "" {
-		mpvCmd = append(mpvCmd, "--audio-channels="+audioCh)
-	}
-	if startSec != nil {
-		mpvCmd = append(mpvCmd, "--start="+formatFloatCompact(*startSec))
-	}
-	mpvCmd = append(mpvCmd, canonicalURL)
-
-	if dryRun {
-		quoted := make([]string, len(mpvCmd))
-		for i, a := range mpvCmd {
-			quoted[i] = ShellQuote(a)
-		}
-		fmt.Println(strings.Join(quoted, " "))
 		return 0
 	}
 
-	if uwsmPath, err := exec.LookPath("uwsm-app"); err == nil {
-		execArgs := append([]string{"uwsm-app", "--"}, mpvCmd...)
-		if err := syscall.Exec(uwsmPath, execArgs, os.Environ()); err != nil {
-			fmt.Fprintf(os.Stderr, "omatube: exec uwsm-app: %v\n", err)
+	insertMode := InsertPlayNow
+	if queueFlag {
+		insertMode = InsertQueue
+	} else if playNextFlag {
+		insertMode = InsertPlayNext
+	}
+
+	parsed := ClassifyURL(u)
+	usePlaylist := false
+	switch parsed.Kind {
+	case URLKindPlaylist:
+		usePlaylist = true
+	case URLKindVideoInPlaylist:
+		switch {
+		case forcePlaylist:
+			usePlaylist = true
+		case forceSingle:
+			usePlaylist = false
+		case playback.PlaylistPrompt == "playlist":
+			usePlaylist = true
+		case playback.PlaylistPrompt == "video":
+			usePlaylist = false
+		default:
+			if dryRun {
+				usePlaylist = false
+			} else {
+				choice := PickPlaylistChoice(parsed)
+				if choice == "" {
+					return 0
+				}
+				usePlaylist = choice == "playlist"
+			}
+		}
+	}
+
+	if usePlaylist {
+		if dryRun {
+			fmt.Printf("DRY RUN: would %s playlist %s\n", insertMode, parsed.PlaylistURL)
+			return 0
+		}
+		if parsed.Kind == URLKindVideoInPlaylist && parsed.VideoURL != "" {
+			var startSec *float64
+			explicitStart := false
+			if parsed.StartSeconds != nil {
+				v := *parsed.StartSeconds
+				startSec = &v
+				explicitStart = v > 0
+			}
+			initPos := 0.0
+			if startSec != nil {
+				initPos = *startSec
+			}
+			initTrack := QueueTrack{
+				ID:     newQueueID("t"),
+				URL:    parsed.VideoURL,
+				Title:  parsed.VideoURL,
+				Pos:    initPos,
+				Source: parsed.Provider,
+			}
+			var target QueueTarget
+			_, err := UpdateQueueLocked(func(q *QueueState) error {
+				t, ok := IngestPlaylist(q, insertMode, PlaylistMeta{
+					URL:    parsed.PlaylistURL,
+					Title:  "Loading playlist…",
+					Source: parsed.Provider,
+					Tracks: []QueueTrack{initTrack},
+				}, parsed.VideoID, true)
+				if !ok {
+					return fmt.Errorf("failed to queue playlist")
+				}
+				target = t
+				return nil
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "omatube: %v\n", err)
+				return 1
+			}
+			if IsResumableURL(target.URL) {
+				SaveLastYouTubeURL(target.URL)
+			}
+			spawnPlaylistExpander(target.NodeID, parsed.PlaylistURL, parsed.VideoID)
+			if insertMode != InsertPlayNow {
+				if notificationsEnabled {
+					Notify("Omatube", "Added playlist to queue", "low", true, "", false, nil)
+				}
+				return 0
+			}
+			return playTarget(target, cfg, cliAudio, cliPlayerClient, startSec, explicitStart, "Loading playlist…", false)
+		}
+
+		// Pure playlist URL (/playlist?list=...): fetch flat items first.
+		notifyID := ""
+		if notificationsEnabled {
+			notifyID = Notify("Omatube", "Fetching playlist…", "low", true, "", true, nil)
+		}
+		meta, err := FetchPlaylist(parsed, cfg)
+		if err != nil {
+			Notify("Omatube: playlist failed", err.Error(), "critical", false, notifyID, false, nil)
+			return 1
+		}
+		var target QueueTarget
+		_, lockErr := UpdateQueueLocked(func(q *QueueState) error {
+			t, ok := IngestPlaylist(q, insertMode, meta, "", false)
+			if !ok {
+				return fmt.Errorf("playlist contained no items")
+			}
+			target = t
+			return nil
+		})
+		if lockErr != nil {
+			Notify("Omatube: queue error", lockErr.Error(), "critical", false, notifyID, false, nil)
+			return 1
+		}
+		if IsResumableURL(target.URL) {
+			SaveLastYouTubeURL(target.URL)
+		}
+		if insertMode != InsertPlayNow {
+			msg := fmt.Sprintf("Queued playlist: %s (%d tracks)", meta.Title, len(meta.Tracks))
+			fmt.Println(msg)
+			if notificationsEnabled {
+				Notify("Omatube", msg, "low", true, notifyID, false, nil)
+			}
+			return 0
+		}
+		return playTarget(target, cfg, cliAudio, cliPlayerClient, nil, false, fmt.Sprintf("Loading %s…", meta.Title), false)
+	}
+
+	// Single video / X / other URL
+	canonURL := parsed.VideoURL
+	if canonURL == "" {
+		canonURL = parsed.CanonicalURL
+	}
+	var startSec *float64
+	explicitStart := false
+	if parsed.StartSeconds != nil {
+		v := *parsed.StartSeconds
+		startSec = &v
+		explicitStart = v > 0
+	}
+
+	if dryRun {
+		if insertMode != InsertPlayNow {
+			fmt.Printf("DRY RUN: would %s video %s\n", insertMode, canonURL)
+			return 0
+		}
+		target := QueueTarget{
+			URL:    canonURL,
+			Title:  canonURL,
+			Source: parsed.Provider,
+		}
+		if startSec != nil {
+			target.Pos = *startSec
+		}
+		return playTarget(target, cfg, cliAudio, cliPlayerClient, startSec, explicitStart, "Loading video…", true)
+	}
+
+	if IsResumableURL(canonURL) {
+		SaveLastYouTubeURL(canonURL)
+	}
+
+	target := QueueTarget{
+		URL:    canonURL,
+		Title:  canonURL,
+		Source: parsed.Provider,
+	}
+	if playback.SingleInstance || insertMode != InsertPlayNow {
+		_, err := UpdateQueueLocked(func(q *QueueState) error {
+			t, ok := IngestVideo(q, insertMode, parsed, canonURL)
+			if ok {
+				target = t
+			}
+			return nil
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: queue update error: %v\n", err)
 			return 1
 		}
 	}
-	mpvPath, err := exec.LookPath("mpv")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "omatube: mpv not found: %v\n", err)
-		return 127
+
+	if insertMode != InsertPlayNow {
+		msg := "Added to queue"
+		if insertMode == InsertPlayNext {
+			msg = "Added to play next"
+		}
+		fmt.Printf("%s: %s\n", msg, target.URL)
+		if notificationsEnabled {
+			Notify("Omatube", msg, "low", true, "", false, nil)
+		}
+		return 0
 	}
-	if err := syscall.Exec(mpvPath, mpvCmd, os.Environ()); err != nil {
-		fmt.Fprintf(os.Stderr, "omatube: exec mpv: %v\n", err)
-		return 1
-	}
-	return 0
+
+	return playTarget(target, cfg, cliAudio, cliPlayerClient, startSec, explicitStart, "Loading video…", false)
 }

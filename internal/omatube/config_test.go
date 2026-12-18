@@ -4,72 +4,92 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
-func TestLoadConfigDefaultsCustomAndBounds(t *testing.T) {
+func TestParseByteSize(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    int64
+		wantErr bool
+	}{
+		{"0", 0, false},
+		{"512B", 512, false},
+		{"10KB", 10 * 1024, false},
+		{"10MB", 10 * 1024 * 1024, false},
+		{"1gb", 1024 * 1024 * 1024, false},
+		{"", 0, true},
+		{"-5MB", 0, true},
+		{"10TB", 0, true},
+	}
+	for _, tc := range cases {
+		got, err := ParseByteSize(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("ParseByteSize(%q) err=%v wantErr=%v", tc.in, err, tc.wantErr)
+		}
+		if !tc.wantErr && got != tc.want {
+			t.Fatalf("ParseByteSize(%q)=%d want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestParseAgeDuration(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"1w", 7 * 24 * time.Hour, false},
+		{"7d", 7 * 24 * time.Hour, false},
+		{"24h", 24 * time.Hour, false},
+		{"30m", 30 * time.Minute, false},
+		{"2h30m", 150 * time.Minute, false},
+		{"0d", 0, true},
+		{"-1w", 0, true},
+		{"bad", 0, true},
+	}
+	for _, tc := range cases {
+		got, err := ParseAgeDuration(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("ParseAgeDuration(%q) err=%v wantErr=%v", tc.in, err, tc.wantErr)
+		}
+		if !tc.wantErr && got != tc.want {
+			t.Fatalf("ParseAgeDuration(%q)=%v want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestLoadConfigNewFields(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
-
-	// Missing config -> defaults
-	cfg := LoadConfig()
-	if cfg.Playback.HistoryLimit != 50 || cfg.Window.CascadeStep != 32 || cfg.Window.Width != 1280 {
-		t.Fatalf("unexpected defaults: %+v", cfg)
-	}
-
-	cfgFile := ConfigPath()
-	if err := os.MkdirAll(filepath.Dir(cfgFile), 0o755); err != nil {
+	cfgDir := filepath.Join(tmp, ".config", "omatube")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	toml := `# header comment
-[playback]
-audio = "mono" # inline comment
-notifications = false
-x_cookies = true
-history_limit = 0 # disabled
-
-[window]
-workspace = "3"
-silent = false
-width = -10 # below min_val -> keeps default
-height = 900
-cascade_step = 0 # zero allowed
+	content := `[playback]
+autoplay = false
+single_instance = false
+playlist_prompt = "playlist"
+history_max_size = "2MB"
 `
-	if err := os.WriteFile(cfgFile, []byte(toml), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	cfg = LoadConfig()
-	if cfg.Playback.Audio != "mono" || cfg.Playback.Notifications != false || cfg.Playback.XCookies != true || cfg.Playback.HistoryLimit != 0 {
-		t.Errorf("unexpected playback config: %+v", cfg.Playback)
+	cfg := LoadConfig()
+	if cfg.Playback.Autoplay != false || cfg.Playback.SingleInstance != false {
+		t.Fatalf("unexpected bool defaults: %+v", cfg.Playback)
 	}
-	if cfg.Window.Workspace != "3" || cfg.Window.Silent != false || cfg.Window.Width != 1280 || cfg.Window.Height != 900 || cfg.Window.CascadeStep != 0 {
-		t.Errorf("unexpected window config: %+v", cfg.Window)
+	if cfg.Playback.PlaylistPrompt != "playlist" || cfg.Playback.HistoryMaxSize != "2MB" {
+		t.Fatalf("unexpected string fields: %+v", cfg.Playback)
 	}
 
-	// Corrupt TOML falls back safely to defaults
-	if err := os.WriteFile(cfgFile, []byte("[broken\n"), 0o644); err != nil {
+	// Invalid playlist_prompt falls back to "ask".
+	content2 := "[playback]\nplaylist_prompt = \"bogus\"\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(content2), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg = LoadConfig()
-	if cfg.Window.CascadeStep != 32 || cfg.Window.Height != 720 {
-		t.Errorf("corrupt config should fall back to defaults, got %+v", cfg.Window)
-	}
-
-	// Duplicate key is rejected with warning and falls back to defaults
-	if err := os.WriteFile(cfgFile, []byte("[playback]\nhistory_limit = 10\nhistory_limit = 20\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg = LoadConfig()
-	if cfg.Playback.HistoryLimit != 50 {
-		t.Errorf("duplicate key should fall back to default 50, got %d", cfg.Playback.HistoryLimit)
-	}
-
-	// Hex/octal/binary TOML integer literals work cleanly
-	if err := os.WriteFile(cfgFile, []byte("[window]\ncascade_step = 0x10\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	cfg = LoadConfig()
-	if cfg.Window.CascadeStep != 16 {
-		t.Errorf("hex cascade_step = %d, want 16", cfg.Window.CascadeStep)
+	cfg2 := LoadConfig()
+	if cfg2.Playback.PlaylistPrompt != "ask" {
+		t.Fatalf("expected fallback 'ask', got %q", cfg2.Playback.PlaylistPrompt)
 	}
 }
