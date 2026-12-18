@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestBuildMpvFileOptionsNoCookieLeak(t *testing.T) {
@@ -49,11 +50,43 @@ func TestSendIPCAndFindActiveSocket(t *testing.T) {
 	}
 	defer ln.Close()
 
+	// Ensure foreignSock has a newer mtime so FindActiveSocket inspects it first and rejects it.
+	time.Sleep(15 * time.Millisecond)
+	foreignSock := filepath.Join(sockDir, "foreign.sock")
+	foreignLn, err := net.Listen("unix", foreignSock)
+	if err != nil {
+		t.Fatalf("listen foreign failed: %v", err)
+	}
+	defer foreignLn.Close()
+
+	foreignDone := make(chan struct{})
+	go func() {
+		defer close(foreignDone)
+		for i := 0; i < 3; i++ {
+			conn, err := foreignLn.Accept()
+			if err != nil {
+				return
+			}
+			sc := bufio.NewScanner(conn)
+			if sc.Scan() {
+				var req map[string]any
+				_ = json.Unmarshal(sc.Bytes(), &req)
+				var data any = "other-mpv-window"
+				if cmd, ok := req["command"].([]any); ok && len(cmd) >= 2 && cmd[1] == "script-opts" {
+					data = map[string]any{}
+				}
+				b, _ := json.Marshal(map[string]any{"data": data, "error": "success", "request_id": req["request_id"]})
+				_, _ = conn.Write(append(b, '\n'))
+			}
+			_ = conn.Close()
+		}
+	}()
+
 	var received [][]any
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; i < 3; i++ {
+		for i := 0; i < 4; i++ {
 			conn, err := ln.Accept()
 			if err != nil {
 				return
@@ -62,11 +95,15 @@ func TestSendIPCAndFindActiveSocket(t *testing.T) {
 			if sc.Scan() {
 				var req map[string]any
 				_ = json.Unmarshal(sc.Bytes(), &req)
+				var data any = 1234
 				if cmd, ok := req["command"].([]any); ok {
 					received = append(received, cmd)
+					if len(cmd) >= 2 && cmd[1] == "wayland-app-id" {
+						data = AppID
+					}
 				}
 				resp := map[string]any{
-					"data":       1234,
+					"data":       data,
 					"error":      "success",
 					"request_id": req["request_id"],
 				}
@@ -79,8 +116,9 @@ func TestSendIPCAndFindActiveSocket(t *testing.T) {
 
 	found := FindActiveSocket()
 	if found != liveSock {
-		t.Fatalf("FindActiveSocket() = %q, want %q", found, liveSock)
+		t.Fatalf("FindActiveSocket() = %q, want %q (foreign socket should be skipped)", found, liveSock)
 	}
+	<-foreignDone
 
 	cfg := DefaultConfig()
 	cfg.Playback.UseCookies = false
@@ -98,7 +136,7 @@ func TestSendIPCAndFindActiveSocket(t *testing.T) {
 	}
 	<-done
 
-	if len(received) != 3 || received[1][0] != "script-message" || received[2][0] != "loadfile" {
+	if len(received) != 4 || received[2][0] != "script-message" || received[3][0] != "loadfile" {
 		t.Fatalf("unexpected IPC commands: %+v", received)
 	}
 }

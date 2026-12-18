@@ -35,7 +35,24 @@ func YtdlRawOptionsParts(rawURL string, playback PlaybackConfig, cliPlayerClient
 	return parts
 }
 
-// FindActiveSocket finds the newest responsive mpv IPC socket in IPCDir(), removing stale sockets.
+// isOmatubeSocket verifies that an alive mpv IPC socket belongs to an omatube window.
+func isOmatubeSocket(sockPath string) bool {
+	if resp, err := SendIPCCommand(sockPath, "get_property", "wayland-app-id"); err == nil {
+		if id, ok := resp["data"].(string); ok && id == AppID {
+			return true
+		}
+	}
+	if resp, err := SendIPCCommand(sockPath, "get_property", "script-opts"); err == nil {
+		if opts, ok := resp["data"].(map[string]any); ok {
+			if active, ok := opts["omatube-active"].(string); ok && active == "yes" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// FindActiveSocket finds the newest responsive omatube mpv IPC socket in IPCDir(), removing stale sockets.
 func FindActiveSocket() string {
 	sockDir := IPCDir()
 	matches, err := filepath.Glob(filepath.Join(sockDir, "*.sock"))
@@ -58,7 +75,9 @@ func FindActiveSocket() string {
 
 	for _, c := range cands {
 		if _, err := SendIPCCommand(c.path, "get_property", "pid"); err == nil {
-			return c.path
+			if isOmatubeSocket(c.path) {
+				return c.path
+			}
 		} else if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, os.ErrNotExist) {
 			_ = os.Remove(c.path)
 		}

@@ -100,25 +100,36 @@ func WithQueueLock(fn func() error) error {
 	return fn()
 }
 
-// LoadQueue reads omatube-queue.json, returning an empty QueueState if missing or invalid.
-func LoadQueue() QueueState {
+func loadQueueFromDisk() (QueueState, error) {
 	state := QueueState{
 		Version: 1,
 		Nodes:   []QueueNode{},
 	}
 	data, err := os.ReadFile(QueuePath())
 	if err != nil {
-		return state
+		if os.IsNotExist(err) {
+			return state, nil
+		}
+		return state, err
 	}
 	var loaded QueueState
 	if err := json.Unmarshal(data, &loaded); err != nil {
-		return state
+		return state, err
 	}
 	if loaded.Nodes == nil {
 		loaded.Nodes = []QueueNode{}
 	}
 	loaded.Version = 1
-	return loaded
+	return loaded, nil
+}
+
+// LoadQueue reads omatube-queue.json without modifying disk on parse errors.
+func LoadQueue() QueueState {
+	state, err := loadQueueFromDisk()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "omatube: warning: invalid %s: %v\n", QueuePath(), err)
+	}
+	return state
 }
 
 // SaveQueue atomically writes QueueState to QueuePath().
@@ -142,11 +153,21 @@ func SaveQueue(q QueueState) error {
 	return os.Rename(tmpPath, path)
 }
 
-// UpdateQueueLocked runs fn under WithQueueLock, persists the mutated QueueState, and returns it.
+// UpdateQueueLocked runs fn under WithQueueLock, backing up corrupt queue JSON before persisting changes.
 func UpdateQueueLocked(fn func(q *QueueState) error) (QueueState, error) {
 	var state QueueState
 	err := WithQueueLock(func() error {
-		state = LoadQueue()
+		var loadErr error
+		state, loadErr = loadQueueFromDisk()
+		if loadErr != nil {
+			qPath := QueuePath()
+			backupPath := fmt.Sprintf("%s.corrupt-%d", qPath, time.Now().UnixNano())
+			if renErr := os.Rename(qPath, backupPath); renErr == nil {
+				fmt.Fprintf(os.Stderr, "omatube: warning: backed up corrupt queue %s -> %s (%v)\n", qPath, backupPath, loadErr)
+			} else {
+				fmt.Fprintf(os.Stderr, "omatube: warning: invalid %s: %v\n", qPath, loadErr)
+			}
+		}
 		if err := fn(&state); err != nil {
 			return err
 		}
@@ -589,26 +610,27 @@ func CompleteTrack(q *QueueState, nodeID, trackID, rawURL string) (removed bool,
 					return true, &t
 				}
 			}
+			if len(q.Nodes) > 0 {
+				if t, ok := targetForNode(q.Nodes[0]); ok {
+					q.ActiveNodeID = t.NodeID
+					q.ActiveTrackID = t.TrackID
+					return true, &t
+				}
+			}
 			q.ActiveNodeID = ""
 			q.ActiveTrackID = ""
 			return true, nil
 		}
 		if tIdx < len(n.Items) {
 			n.CurrentIndex = tIdx
-			if t, ok := targetForNode(*n); ok {
-				q.ActiveNodeID = t.NodeID
-				q.ActiveTrackID = t.TrackID
-				return true, &t
-			}
+		} else {
+			// Finished tail of a playlist started mid-way while earlier tracks remain; wrap to index 0.
+			n.CurrentIndex = 0
 		}
-		// Reached the end of this playlist node's tail; advance to the next top-level node if one exists.
-		n.CurrentIndex = 0
-		if nIdx+1 < len(q.Nodes) {
-			if t, ok := targetForNode(q.Nodes[nIdx+1]); ok {
-				q.ActiveNodeID = t.NodeID
-				q.ActiveTrackID = t.TrackID
-				return true, &t
-			}
+		if t, ok := targetForNode(*n); ok {
+			q.ActiveNodeID = t.NodeID
+			q.ActiveTrackID = t.TrackID
+			return true, &t
 		}
 		q.ActiveNodeID = ""
 		q.ActiveTrackID = ""

@@ -2118,12 +2118,20 @@ class TestOmatube(unittest.TestCase):
             self.assertEqual(mpv_calls[0][-1], "https://www.youtube.com/watch?v=bbbbbbbbbbb")
             self.assertEqual(mpv_calls[1][-1], "https://www.youtube.com/watch?v=aaaaaaaaaaa")
 
-            # Remove second item, then clear
+            # Remove second item, dry-run clear keeps items, then real clear empties queue
             subprocess.run([str(OMATUBE_BIN), "queue", "remove", nodes[1]["id"]], env=env, check=True)
             q_after_rm = json.loads(subprocess.check_output(
                 [str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True
             ))
             self.assertEqual(len(q_after_rm["nodes"]), 2)
+            dry_clear = subprocess.check_output(
+                [str(OMATUBE_BIN), "queue", "clear", "--dry-run"], env=env, text=True
+            )
+            self.assertIn("DRY RUN: would clear 2 queue items", dry_clear)
+            q_after_dry_clear = json.loads(subprocess.check_output(
+                [str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True
+            ))
+            self.assertEqual(len(q_after_dry_clear["nodes"]), 2)
             subprocess.run([str(OMATUBE_BIN), "queue", "clear"], env=env, check=True, stdout=subprocess.DEVNULL)
             q_cleared = json.loads(subprocess.check_output(
                 [str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True
@@ -2277,6 +2285,41 @@ class TestOmatube(unittest.TestCase):
                 final_q = json.loads(mpv_q_file.read_text(encoding="utf-8"))
                 self.assertEqual(len(final_q["nodes"]), 0)
                 self.assertEqual(final_q.get("active_node_id", ""), "")
+
+    def test_release_archive_contains_no_sigpipe(self):
+        subprocess.run(["bash", "-n", str(RELEASE_SCRIPT)], check=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            db_src = tmp_path / "db-src"
+            pkg_src = tmp_path / "pkg-src"
+            (db_src / "omatube-0.3.1-1").mkdir(parents=True)
+            (db_src / "omatube-0.3.1-1" / "desc").write_text("omatube\n", encoding="utf-8")
+            (pkg_src / "usr" / "bin").mkdir(parents=True)
+            (pkg_src / "usr" / "bin" / "omatube").write_bytes(b"ELF")
+
+            # Add thousands of extra entries after the matching file so piping tar | grep -q
+            # would trigger SIGPIPE on early grep exit if unbuffered/piped directly.
+            (db_src / "z-pad").mkdir()
+            (pkg_src / "z-pad").mkdir()
+            for i in range(2500):
+                (db_src / "z-pad" / f"filler-entry-with-long-name-{i:04d}").write_bytes(b"x")
+                (pkg_src / "z-pad" / f"filler-entry-with-long-name-{i:04d}").write_bytes(b"x")
+
+            db_archive = tmp_path / "omatube.db"
+            pkg_archive = tmp_path / "omatube-0.3.1-1-x86_64.pkg.tar.zst"
+            subprocess.run(["tar", "-czf", str(db_archive), "-C", str(db_src), "."], check=True)
+            subprocess.run(["tar", "--zstd", "-cf", str(pkg_archive), "-C", str(pkg_src), "usr", "z-pad"], check=True)
+
+            script = (
+                "set -euo pipefail\n"
+                f"source {shlex.quote(str(RELEASE_SCRIPT))}\n"
+                f"archive_contains gzip {shlex.quote(str(db_archive))} -E '(^|\\./)omatube-0\\.3\\.1-1/'\n"
+                f"archive_contains zstd {shlex.quote(str(pkg_archive))} -x 'usr/bin/omatube'\n"
+                f"if archive_contains zstd {shlex.quote(str(pkg_archive))} -x 'usr/bin/missing'; then exit 99; fi\n"
+                "echo ARCHIVE_CONTAINS_OK\n"
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
+            self.assertEqual(res.stdout.strip(), "ARCHIVE_CONTAINS_OK")
 
 
 

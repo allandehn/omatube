@@ -82,6 +82,24 @@ load_github_key() {
   fi
 }
 
+# Check whether a tar.gz or tar.zst archive contains an entry matching a grep pattern,
+# writing the listing to a temp file so grep's early exit cannot trigger SIGPIPE under pipefail.
+archive_contains() {
+  local mode=$1 archive=$2 grep_flag=$3 pattern=$4
+  local listfile rc=0
+  listfile=$(mktemp)
+  if [[ $mode == zstd ]]; then
+    tar --zstd -tf "$archive" >"$listfile" || rc=$?
+  else
+    tar -tzf "$archive" >"$listfile" || rc=$?
+  fi
+  if (( rc == 0 )); then
+    grep -q "$grep_flag" -- "$pattern" "$listfile" || rc=$?
+  fi
+  rm -f "$listfile"
+  return "$rc"
+}
+
 # Lets tests source this file for load_github_key without running a release.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
   return 0
@@ -317,12 +335,19 @@ TAG=$(curl -fsSL --max-time 60 "https://api.github.com/repos/$REPO/releases/late
 for spec in "repo:$PKG_X86_64" "repo-aarch64:$PKG_AARCH64"; do
   rtag=${spec%%:*}
   rpkg=${spec#*:}
-  curl -fsSL --max-time 120 "https://github.com/$REPO/releases/download/$rtag/omatube.db" | tar tz | grep -q "^omatube-$VER-1/" \
+  local_db="$WORK/verify-$rtag-omatube.db"
+  local_pkg="$WORK/verify-$rtag-$rpkg"
+  curl -fsSL --max-time 120 "https://github.com/$REPO/releases/download/$rtag/omatube.db" -o "$local_db" \
+    || die "failed to download public $rtag db"
+  archive_contains gzip "$local_db" -E "^omatube-$VER-1/" \
     || die "public $rtag db does not list omatube-$VER-1"
   curl -fsIL --max-time 60 -o /dev/null "https://github.com/$REPO/releases/download/$rtag/omatube.db.sig" \
     || die "public $rtag db.sig not reachable"
-  curl -fsSL --max-time 300 "https://github.com/$REPO/releases/download/$rtag/$rpkg" | tar --zstd -t | grep -qx usr/bin/omatube \
+  curl -fsSL --max-time 300 "https://github.com/$REPO/releases/download/$rtag/$rpkg" -o "$local_pkg" \
+    || die "failed to download public $rtag package $rpkg"
+  archive_contains zstd "$local_pkg" -x "usr/bin/omatube" \
     || die "public $rtag package lacks usr/bin/omatube"
+  rm -f "$local_db" "$local_pkg"
 done
 for u in "https://raw.githubusercontent.com/$REPO/main/install.sh" \
          "https://github.com/allandehn/omaear/releases/download/repo/omaear.asc"; do

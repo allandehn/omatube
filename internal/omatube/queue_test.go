@@ -1,6 +1,8 @@
 package omatube
 
 import (
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -138,5 +140,118 @@ func TestQueueConcurrentFlock(t *testing.T) {
 	final := LoadQueue()
 	if len(final.Nodes) != len(urls) {
 		t.Fatalf("expected %d nodes after concurrent lock updates, got %d", len(urls), len(final.Nodes))
+	}
+}
+
+func TestCompleteTrackMidPlaylistPlaysEarlierTracksThenPrunes(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+
+	q := QueueState{
+		Version:       1,
+		ActiveNodeID:  "pl_1",
+		ActiveTrackID: "t2",
+		Nodes: []QueueNode{
+			{
+				ID:           "pl_1",
+				Kind:         "playlist",
+				URL:          "https://www.youtube.com/playlist?list=PLmid",
+				Title:        "Mid Playlist",
+				CurrentIndex: 1,
+				Items: []QueueTrack{
+					{ID: "t1", URL: "https://www.youtube.com/watch?v=11111111111", Title: "Track 1"},
+					{ID: "t2", URL: "https://www.youtube.com/watch?v=22222222222", Title: "Track 2"},
+					{ID: "t3", URL: "https://www.youtube.com/watch?v=33333333333", Title: "Track 3"},
+				},
+			},
+			{
+				ID:    "v_after",
+				Kind:  "video",
+				URL:   "https://www.youtube.com/watch?v=44444444444",
+				Title: "After Video",
+			},
+		},
+	}
+
+	// Finish t2 -> advances to t3
+	removed, next := CompleteTrack(&q, "pl_1", "t2", "")
+	if !removed || next == nil || next.TrackID != "t3" {
+		t.Fatalf("expected advance t2 -> t3, got removed=%v next=%+v", removed, next)
+	}
+
+	// Finish t3 (tail of playlist) -> wraps to earlier remaining track t1 instead of stranding it
+	removed, next = CompleteTrack(&q, "pl_1", "t3", "")
+	if !removed || next == nil || next.TrackID != "t1" {
+		t.Fatalf("expected wrap t3 -> t1, got removed=%v next=%+v", removed, next)
+	}
+
+	// Finish t1 -> empties playlist folder, prunes it, advances to v_after
+	removed, next = CompleteTrack(&q, "pl_1", "t1", "")
+	if !removed || next == nil || next.NodeID != "v_after" || len(q.Nodes) != 1 {
+		t.Fatalf("expected playlist pruned and advance to v_after, got removed=%v next=%+v nodes=%d", removed, next, len(q.Nodes))
+	}
+
+	// Finish v_after -> queue empty -> nil next
+	removed, next = CompleteTrack(&q, "v_after", "", "")
+	if !removed || next != nil || len(q.Nodes) != 0 {
+		t.Fatalf("expected nil next on empty queue, got removed=%v next=%+v nodes=%d", removed, next, len(q.Nodes))
+	}
+
+	// Also verify finishing the last node in queue when an earlier node still exists wraps to index 0.
+	qWrap := QueueState{
+		Version:      1,
+		ActiveNodeID: "v_second",
+		Nodes: []QueueNode{
+			{ID: "v_first", Kind: "video", URL: "https://www.youtube.com/watch?v=aaaaaaaaaaa", Title: "First"},
+			{ID: "v_second", Kind: "video", URL: "https://www.youtube.com/watch?v=bbbbbbbbbbb", Title: "Second"},
+		},
+	}
+	removed, next = CompleteTrack(&qWrap, "v_second", "", "")
+	if !removed || next == nil || next.NodeID != "v_first" || len(qWrap.Nodes) != 1 {
+		t.Fatalf("expected wrap to remaining node v_first, got removed=%v next=%+v nodes=%d", removed, next, len(qWrap.Nodes))
+	}
+}
+
+func TestCorruptQueueBackedUpInsteadOfLost(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+
+	qPath := QueuePath()
+	if err := os.MkdirAll(filepath.Dir(qPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	corruptData := []byte("{corrupt queue json!!!")
+	if err := os.WriteFile(qPath, corruptData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-only LoadQueue does not delete or overwrite the corrupt file.
+	loaded := LoadQueue()
+	if len(loaded.Nodes) != 0 {
+		t.Fatalf("expected empty fallback state on corrupt queue, got %+v", loaded)
+	}
+	stillThere, err := os.ReadFile(qPath)
+	if err != nil || string(stillThere) != string(corruptData) {
+		t.Fatalf("LoadQueue altered corrupt queue file: err=%v data=%q", err, stillThere)
+	}
+
+	// UpdateQueueLocked backs up corrupt file before writing fresh queue state.
+	if _, err := UpdateQueueLocked(func(q *QueueState) error {
+		IngestVideo(q, InsertPlayNow, ClassifyURL("https://youtu.be/dQw4w9WgXcQ"), "Fresh")
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateQueueLocked failed: %v", err)
+	}
+
+	matches, err := filepath.Glob(qPath + ".corrupt-*")
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 corrupt queue backup, got matches=%v err=%v", matches, err)
+	}
+	bakData, err := os.ReadFile(matches[0])
+	if err != nil || string(bakData) != string(corruptData) {
+		t.Fatalf("unexpected backup contents: %q err=%v", bakData, err)
+	}
+	if len(LoadQueue().Nodes) != 1 {
+		t.Fatalf("expected newly saved node after recovery")
 	}
 }

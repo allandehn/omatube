@@ -26,7 +26,7 @@ func PrintHelp() {
 			"                                                     Always open playback history picker (or --print list)\n" +
 			"  omatube --history-remove [--dry-run]               Remove entries from history (keeps saved progress)\n" +
 			"  omatube --history-clear [AGE] [--dry-run]          Clear all history (or entries older than AGE, e.g. 1w, 7d, 24h)\n" +
-			"  omatube queue <list|status|play|remove|clear|next|prev> [ARGS]\n" +
+			"  omatube queue <list|status|play|remove|clear [--dry-run]|next|prev> [ARGS]\n" +
 			"                                                     Inspect or control the active playback queue\n" +
 			"  omatube history list [--json]                      List watched history entries\n" +
 			"  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n" +
@@ -386,6 +386,27 @@ func cmdQueue(args []string) int {
 		return 0
 
 	case "clear":
+		dryRun := containsFlag(rest, "--dry-run")
+		if dryRun {
+			q := LoadQueue()
+			if len(q.Nodes) == 0 {
+				fmt.Println("DRY RUN: Queue is already empty.")
+				return 0
+			}
+			noun := "items"
+			if len(q.Nodes) == 1 {
+				noun = "item"
+			}
+			fmt.Printf("DRY RUN: would clear %d queue %s (keeping watch_later and history):\n", len(q.Nodes), noun)
+			for _, n := range q.Nodes {
+				if n.Kind == "playlist" {
+					fmt.Printf("  [playlist] %s (%d tracks)\n", n.Title, len(n.Items))
+				} else {
+					fmt.Printf("  %s\n", n.Title)
+				}
+			}
+			return 0
+		}
 		if _, err := UpdateQueueLocked(func(q *QueueState) error {
 			q.Nodes = []QueueNode{}
 			q.ActiveNodeID = ""
