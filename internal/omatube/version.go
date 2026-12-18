@@ -1,7 +1,7 @@
 package omatube
 
 const (
-	Version  = "0.3.1"
+	Version  = "0.3.2"
 	AppID    = "dk.allandehn.mpv-youtube"
 	IconName = "omatube-symbolic"
 )

@@ -1,6 +1,7 @@
 package omatube
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -151,6 +152,27 @@ func MaybeReloadHyprland(noReload bool) {
 		if _, err := exec.LookPath("hyprctl"); err == nil {
 			_ = exec.Command("hyprctl", "reload").Run()
 		}
+	}
+}
+
+func maybeSyncShellPlugin(enable bool, noReload bool) {
+	if noReload {
+		return
+	}
+	if _, err := exec.LookPath("omarchy-shell"); err != nil {
+		return
+	}
+	runShell := func(args ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "omarchy-shell", args...).Run()
+	}
+	if enable {
+		runShell("shell", "rescanPlugins")
+		runShell("shell", "enablePlugin", PluginID, "{}")
+	} else {
+		runShell("shell", "disablePlugin", PluginID)
+		runShell("shell", "rescanPlugins")
 	}
 }
 
@@ -355,6 +377,13 @@ func runSetup() error {
 		}
 	}
 
+	srcPlugin := ShareFile(filepath.Join("omarchy-plugin", PluginID))
+	if info, err := os.Stat(srcPlugin); err == nil && info.IsDir() {
+		if err := syncSymlink(srcPlugin, PluginDir(), true); err != nil {
+			return err
+		}
+	}
+
 	blocks := []struct {
 		rel    string
 		begin  string
@@ -431,6 +460,7 @@ func CmdSetup(noReload bool) int {
 		return 1
 	}
 	MaybeReloadHyprland(noReload)
+	maybeSyncShellPlugin(true, noReload)
 	fmt.Println("omatube setup complete.")
 	return 0
 }
@@ -451,6 +481,15 @@ func runRemove() error {
 	if info, err := os.Lstat(dstIcon); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		if resolved, err := filepath.EvalSymlinks(dstIcon); err == nil && filepath.Base(resolved) == "omatube-symbolic.svg" {
 			if err := os.Remove(dstIcon); err != nil {
+				return err
+			}
+		}
+	}
+
+	dstPlugin := PluginDir()
+	if info, err := os.Lstat(dstPlugin); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		if resolved, err := filepath.EvalSymlinks(dstPlugin); err == nil && filepath.Base(resolved) == PluginID {
+			if err := os.Remove(dstPlugin); err != nil {
 				return err
 			}
 		}
@@ -483,6 +522,7 @@ func CmdRemove(noReload bool) int {
 		return 1
 	}
 	MaybeReloadHyprland(noReload)
+	maybeSyncShellPlugin(false, noReload)
 	fmt.Println("omatube configuration removed.")
 	fmt.Println(
 		"Kept user config (~/.config/omatube/config.toml) and local state " +

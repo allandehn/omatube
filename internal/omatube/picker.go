@@ -1,12 +1,52 @@
 package omatube
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
+
+const PluginID = "allandehn.omatube"
+
+// PluginDir returns the user's installed Omarchy shell plugin directory for omatube.
+func PluginDir() string {
+	return filepath.Join(HomeDir(), ".config", "omarchy", "plugins", PluginID)
+}
+
+func summonOverlay(payload map[string]any) bool {
+	if _, err := exec.LookPath("omarchy-shell"); err != nil {
+		return false
+	}
+	if info, err := os.Stat(filepath.Join(PluginDir(), "manifest.json")); err != nil || info.IsDir() {
+		return false
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "omarchy-shell", "shell", "summon", PluginID, string(encoded)).Output()
+	return err == nil && strings.TrimSpace(string(out)) == "ok"
+}
+
+// SummonConsole opens (or toggles) the Quickshell Omatube Console overlay on view ("queue" or "history").
+func SummonConsole(view string, toggle bool) bool {
+	if view == "" {
+		view = "queue"
+	}
+	return summonOverlay(map[string]any{
+		"mode":   "console",
+		"view":   view,
+		"toggle": toggle,
+	})
+}
 
 // PickResult holds the outcome of PickHistoryEntry.
 type PickResult struct {
@@ -220,6 +260,35 @@ func PickHistoryEntry(entries []HistoryEntry, now *float64, allowRemove bool) Pi
 
 // PickPlaylistChoice asks the user whether a mixed video+playlist URL should load the playlist or only the single video.
 func PickPlaylistChoice(parsed ParsedMediaURL) string {
+	if tmpDir, err := os.MkdirTemp("", "omatube-prompt-*"); err == nil {
+		defer os.RemoveAll(tmpDir)
+		selPath := filepath.Join(tmpDir, "selection")
+		donePath := filepath.Join(tmpDir, "done")
+		if summonOverlay(map[string]any{
+			"mode":          "playlist-prompt",
+			"url":           parsed.Raw,
+			"playlistUrl":   parsed.PlaylistURL,
+			"videoUrl":      parsed.VideoURL,
+			"provider":      parsed.Provider,
+			"selectionFile": selPath,
+			"doneFile":      donePath,
+		}) {
+			deadline := time.Now().Add(60 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, statErr := os.Stat(donePath); statErr == nil {
+					data, _ := os.ReadFile(selPath)
+					choice := strings.TrimSpace(string(data))
+					if choice == "playlist" || choice == "video" {
+						return choice
+					}
+					return ""
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			return ""
+		}
+	}
+
 	type choiceRow struct {
 		glyph   string
 		label   string

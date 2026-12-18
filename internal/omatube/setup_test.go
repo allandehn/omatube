@@ -170,3 +170,30 @@ func TestCmdSetupFailsOnWriteError(t *testing.T) {
 		t.Fatalf("CmdSetup returned 0 despite ~/.config/mpv being a file")
 	}
 }
+
+func TestPluginSymlinkAndRemoval(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	src := filepath.Join(tmp, "repo-share", "omarchy-plugin", PluginID)
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "manifest.json"), []byte(`{"schemaVersion":1,"id":"allandehn.omatube"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := syncSymlink(src, PluginDir(), true); err != nil {
+		t.Fatalf("syncSymlink plugin failed: %v", err)
+	}
+	info, err := os.Lstat(PluginDir())
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink at %s, err=%v", PluginDir(), err)
+	}
+
+	if err := runRemove(); err != nil {
+		t.Fatalf("runRemove failed: %v", err)
+	}
+	if _, err := os.Lstat(PluginDir()); !os.IsNotExist(err) {
+		t.Fatalf("expected plugin symlink removed, got err=%v", err)
+	}
+}

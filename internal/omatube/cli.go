@@ -26,9 +26,14 @@ func PrintHelp() {
 			"                                                     Always open playback history picker (or --print list)\n" +
 			"  omatube --history-remove [--dry-run]               Remove entries from history (keeps saved progress)\n" +
 			"  omatube --history-clear [AGE] [--dry-run]          Clear all history (or entries older than AGE, e.g. 1w, 7d, 24h)\n" +
+			"  omatube console [--history] [--dry-run]          Open or toggle the Quickshell media console\n" +
+			"  omatube console-state [--json]                     Dump queue, history, player, and config state\n" +
 			"  omatube queue <list|status|play|remove|clear [--dry-run]|next|prev> [ARGS]\n" +
 			"                                                     Inspect or control the active playback queue\n" +
-			"  omatube history list [--json]                      List watched history entries\n" +
+			"  omatube player <toggle-pause|audio <mono|stereo|default>>\n" +
+			"                                                     Control the active mpv Scratchpad window\n" +
+			"  omatube config set autoplay <on|off|toggle>        Persist [playback] settings in config.toml\n" +
+			"  omatube history <list [--json]|remove <URL>>       Inspect or remove watched history entries\n" +
 			"  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n" +
 			"  omatube remove [--no-reload]                       Remove omatube user configuration\n" +
 			"  omatube --version                                  Show version\n" +
@@ -468,6 +473,143 @@ func cmdHistoryList(args []string) int {
 	return 0
 }
 
+func cmdConsoleState() int {
+	cfg := LoadConfig()
+	q := LoadQueue()
+	EnrichQueueFromWatchLater(&q)
+	if q.Nodes == nil {
+		q.Nodes = []QueueNode{}
+	}
+	limit := cfg.Playback.HistoryLimit
+	entries := LoadHistory(&limit, false)
+	if entries == nil {
+		entries = []HistoryEntry{}
+	}
+	sock := FindActiveSocket()
+	player := QueryMpvStatus(sock)
+	return printJSON(map[string]any{
+		"queue":   q,
+		"history": entries,
+		"player":  player,
+		"config": map[string]any{
+			"autoplay":         cfg.Playback.Autoplay,
+			"single_instance":  cfg.Playback.SingleInstance,
+			"playlist_prompt":  cfg.Playback.PlaylistPrompt,
+			"audio":            cfg.Playback.Audio,
+			"history_limit":    cfg.Playback.HistoryLimit,
+			"history_max_size": cfg.Playback.HistoryMaxSize,
+		},
+	})
+}
+
+func cmdConsole(args []string) int {
+	view := "queue"
+	if containsFlag(args, "--history") {
+		view = "history"
+	}
+	dryRun := containsFlag(args, "--dry-run")
+	if dryRun {
+		payload, _ := json.Marshal(map[string]any{
+			"mode":   "console",
+			"view":   view,
+			"toggle": true,
+		})
+		fmt.Printf("omarchy-shell shell summon %s %s\n", PluginID, ShellQuote(string(payload)))
+		return 0
+	}
+	if SummonConsole(view, true) {
+		return 0
+	}
+	if view == "history" {
+		return Main([]string{"--history"})
+	}
+	return Main([]string{"--resume-last"})
+}
+
+func cmdPlayer(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "omatube: usage: omatube player <toggle-pause|audio <mono|stereo|default>>")
+		return 2
+	}
+	sock := FindActiveSocket()
+	if sock == "" {
+		fmt.Fprintln(os.Stderr, "omatube: no active omatube player window")
+		return 1
+	}
+	switch args[0] {
+	case "toggle-pause":
+		if err := TogglePauseMpv(sock); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: toggle pause failed: %v\n", err)
+			return 1
+		}
+		fmt.Println("Toggled playback pause.")
+		return 0
+	case "audio":
+		if len(args) < 2 {
+			fmt.Fprintln(os.Stderr, "omatube: usage: omatube player audio <mono|stereo|default>")
+			return 2
+		}
+		if err := SetAudioChannelsMpv(sock, args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Set audio channels: %s\n", strings.ToLower(strings.TrimSpace(args[1])))
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "omatube: unknown player subcommand %q\n", args[0])
+		return 2
+	}
+}
+
+func cmdConfig(args []string) int {
+	if len(args) < 3 || args[0] != "set" {
+		fmt.Fprintln(os.Stderr, "omatube: usage: omatube config set autoplay <on|off|toggle>")
+		return 2
+	}
+	key := strings.ToLower(strings.TrimSpace(args[1]))
+	rawVal := strings.ToLower(strings.TrimSpace(args[2]))
+	switch key {
+	case "autoplay":
+		cfg := LoadConfig()
+		var next bool
+		switch rawVal {
+		case "on", "true", "1", "yes":
+			next = true
+		case "off", "false", "0", "no":
+			next = false
+		case "toggle":
+			next = !cfg.Playback.Autoplay
+		default:
+			fmt.Fprintf(os.Stderr, "omatube: invalid autoplay value %q (expected on, off, or toggle)\n", args[2])
+			return 2
+		}
+		if err := SetPlaybackBool("autoplay", next); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: config update failed: %v\n", err)
+			return 1
+		}
+		fmt.Printf("autoplay = %t\n", next)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "omatube: unsupported config key %q\n", args[1])
+		return 2
+	}
+}
+
+func cmdHistoryRemoveURL(args []string) int {
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		fmt.Fprintln(os.Stderr, "omatube: usage: omatube history remove <url>")
+		return 2
+	}
+	raw := strings.TrimSpace(args[0])
+	targets := map[string]bool{raw: true}
+	if canon, ok := ValidateHistoryURL(raw); ok {
+		targets[canon] = true
+	}
+	removed := RemoveFromHistory(targets)
+	fmt.Printf("Removed %d history item(s).\n", removed)
+	return 0
+}
+
 func cmdInternalHook(mode string, args []string) int {
 	fs := flag.NewFlagSet(mode, flag.ContinueOnError)
 	rawURL := fs.String("url", "", "")
@@ -546,15 +688,16 @@ func cmdInternalHook(mode string, args []string) int {
 
 		var nextTarget *QueueTarget
 		var removed bool
+		var queueEmpty bool
 		_, _ = UpdateQueueLocked(func(q *QueueState) error {
 			removed, nextTarget = CompleteTrack(q, *nodeID, *trackID, *rawURL)
+			queueEmpty = len(q.Nodes) == 0
 			return nil
 		})
-		_ = removed
 		if *ipcSock != "" && cfg.Playback.Autoplay {
 			if nextTarget != nil {
 				_ = LoadIntoRunningMpv(*ipcSock, *nextTarget, cfg, "", nil, nil)
-			} else {
+			} else if removed && queueEmpty {
 				_ = QuitMpv(*ipcSock)
 			}
 		}
@@ -643,11 +786,24 @@ func Main(args []string) int {
 			return CmdRemove(containsFlag(args[1:], "--no-reload"))
 		case "queue":
 			return cmdQueue(args[1:])
+		case "console":
+			return cmdConsole(args[1:])
+		case "console-state":
+			return cmdConsoleState()
+		case "player":
+			return cmdPlayer(args[1:])
+		case "config":
+			return cmdConfig(args[1:])
 		case "history":
-			if len(args) > 1 && args[1] == "list" {
-				return cmdHistoryList(args[2:])
+			if len(args) > 1 {
+				switch args[1] {
+				case "list":
+					return cmdHistoryList(args[2:])
+				case "remove":
+					return cmdHistoryRemoveURL(args[2:])
+				}
 			}
-			fmt.Fprintln(os.Stderr, "omatube: usage: omatube history list [--json]")
+			fmt.Fprintln(os.Stderr, "omatube: usage: omatube history <list [--json]|remove <url>>")
 			return 2
 		case "--internal-on-progress", "--internal-on-eof", "--internal-expand-playlist":
 			return cmdInternalHook(args[0], args[1:])
@@ -749,6 +905,26 @@ func Main(args []string) int {
 	}
 
 	if showHistory || resumeLast {
+		if !dryRun && !printHistory {
+			if showHistory {
+				if SummonConsole("history", true) {
+					return 0
+				}
+			} else {
+				q := LoadQueue()
+				histPre := LoadHistory(&historyLimit, historyLimit > 0 || resumeLast)
+				if len(q.Nodes) > 0 {
+					if SummonConsole("queue", true) {
+						return 0
+					}
+				} else if len(histPre) > 1 {
+					if SummonConsole("history", true) {
+						return 0
+					}
+				}
+			}
+		}
+
 		entries := LoadHistory(&historyLimit, historyLimit > 0 || resumeLast)
 		if len(entries) == 0 {
 			var dryMsg, toastMsg string

@@ -180,6 +180,28 @@ func QuitMpv(sockPath string) error {
 	return err
 }
 
+// TogglePauseMpv cycles pause state on a running mpv IPC socket.
+func TogglePauseMpv(sockPath string) error {
+	_, err := SendIPCCommand(sockPath, "cycle", "pause")
+	return err
+}
+
+// SetAudioChannelsMpv updates audio-channels on a running mpv IPC socket ("mono", "stereo", "default").
+func SetAudioChannelsMpv(sockPath, mode string) error {
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	target := ""
+	switch norm {
+	case "mono":
+		target = "mono"
+	case "stereo", "default", "":
+		target = "auto-safe"
+	default:
+		return fmt.Errorf("unsupported audio mode %q (expected mono, stereo, or default)", mode)
+	}
+	_, err := SendIPCCommand(sockPath, "set_property", "audio-channels", target)
+	return err
+}
+
 // QueryMpvStatus queries playback properties from an active mpv IPC socket.
 func QueryMpvStatus(sockPath string) map[string]any {
 	out := map[string]any{

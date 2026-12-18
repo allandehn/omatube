@@ -458,3 +458,113 @@ func ParseAgeDuration(raw string) (time.Duration, error) {
 	}
 	return d, nil
 }
+
+// SetPlaybackBool sets or updates a boolean key inside [playback] in config.toml, preserving comments.
+func SetPlaybackBool(key string, val bool) error {
+	if key == "" {
+		return fmt.Errorf("empty config key")
+	}
+	for _, r := range key {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+			return fmt.Errorf("invalid config key %q", key)
+		}
+	}
+
+	cfgPath := ConfigPath()
+	rawBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return err
+		}
+		if tpl, tplErr := os.ReadFile(ShareFile("config.toml")); tplErr == nil {
+			rawBytes = tpl
+		} else {
+			rawBytes = []byte("[playback]\n")
+		}
+	}
+
+	valStr := "false"
+	if val {
+		valStr = "true"
+	}
+
+	lines := strings.Split(string(rawBytes), "\n")
+	section := ""
+	inPlayback := false
+	playbackEnd := -1
+	replaced := false
+
+	for i, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") && !strings.HasPrefix(trimmed, "[[") {
+			if inPlayback && playbackEnd < 0 {
+				playbackEnd = i
+			}
+			section = strings.ToLower(strings.TrimSpace(trimmed[1 : len(trimmed)-1]))
+			inPlayback = section == "playback"
+			continue
+		}
+		if inPlayback && trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			if eq := strings.IndexByte(line, '='); eq > 0 {
+				lhs := strings.TrimSpace(line[:eq])
+				if lhs == key {
+					rhs := line[eq+1:]
+					comment := ""
+					if hash := strings.IndexByte(rhs, '#'); hash >= 0 {
+						comment = "  " + strings.TrimSpace(rhs[hash:])
+					}
+					indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
+					indent := line[:indentLen]
+					cr := ""
+					if strings.HasSuffix(rawLine, "\r") {
+						cr = "\r"
+					}
+					lines[i] = fmt.Sprintf("%s%s = %s%s%s", indent, key, valStr, comment, cr)
+					replaced = true
+					break
+				}
+			}
+		}
+	}
+
+	if !replaced {
+		newLine := fmt.Sprintf("%s = %s", key, valStr)
+		if playbackEnd >= 0 {
+			out := make([]string, 0, len(lines)+1)
+			out = append(out, lines[:playbackEnd]...)
+			out = append(out, newLine)
+			out = append(out, lines[playbackEnd:]...)
+			lines = out
+		} else if inPlayback {
+			// Insert before trailing empty lines if file ended with newline.
+			insertAt := len(lines)
+			for insertAt > 0 && strings.TrimSpace(lines[insertAt-1]) == "" {
+				insertAt--
+			}
+			out := make([]string, 0, len(lines)+1)
+			out = append(out, lines[:insertAt]...)
+			out = append(out, newLine)
+			out = append(out, lines[insertAt:]...)
+			lines = out
+		} else {
+			if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) != "" {
+				lines = append(lines, "")
+			}
+			lines = append(lines, "[playback]", newLine, "")
+		}
+	}
+
+	outText := strings.Join(lines, "\n")
+	if !strings.HasSuffix(outText, "\n") {
+		outText += "\n"
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		return err
+	}
+	tmpPath := fmt.Sprintf("%s.%d.tmp", cfgPath, os.Getpid())
+	if err := os.WriteFile(tmpPath, []byte(outText), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, cfgPath)
+}
