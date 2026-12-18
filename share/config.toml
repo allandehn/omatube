@@ -16,7 +16,11 @@ sync_youtube = true       # sync quit/EOF position back to your YouTube account
 browser = "auto"          # browser cookie source ("auto" detects Omarchy's default browser; or "chrome", "chromium", "brave", "firefox", ...)
 keyring = "GNOMEKEYRING"  # Linux keyring for Chromium-based browser cookies (GNOMEKEYRING, KWALLET6, BASICTEXT)
 player_client = ""        # optional yt-dlp YouTube player_client override (e.g. "visionos"; empty = yt-dlp default)
+autoplay = true           # advance to the next queued item when the current video finishes (quits mpv when queue is empty)
+single_instance = true    # reuse one Scratchpad mpv window via IPC (false spawns stacked windows)
+playlist_prompt = "ask"   # when a video URL also has ?list=...: "ask", "playlist", or "video"
 history_limit = 50        # max recent YouTube/X videos stored in ~/.local/state/mpv/omatube-history.json (0 to disable)
+history_max_size = "10MB" # max size of ~/.local/state/mpv/omatube-history.json ("B", "KB", "MB", "GB", or "0" for no byte cap)
 
 [window]
 workspace = "special:scratchpad"  # target workspace ("special:scratchpad", "current", "2", ...)

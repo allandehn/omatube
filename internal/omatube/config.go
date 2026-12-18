@@ -4,22 +4,28 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // PlaybackConfig holds [playback] settings from config.toml.
 type PlaybackConfig struct {
-	Audio         string
-	PauseExisting bool
-	Notifications bool
-	UseCookies    bool
-	XCookies      bool
-	SyncYouTube   bool
-	Browser       string
-	Keyring       string
-	PlayerClient  string
-	HistoryLimit  int
+	Audio          string
+	PauseExisting  bool
+	Notifications  bool
+	UseCookies     bool
+	XCookies       bool
+	SyncYouTube    bool
+	Browser        string
+	Keyring        string
+	PlayerClient   string
+	HistoryLimit   int
+	Autoplay       bool
+	SingleInstance bool
+	PlaylistPrompt string
+	HistoryMaxSize string
 }
 
 // WindowConfig holds [window] settings from config.toml.
@@ -50,16 +56,20 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Playback: PlaybackConfig{
-			Audio:         "default",
-			PauseExisting: true,
-			Notifications: true,
-			UseCookies:    true,
-			XCookies:      false,
-			SyncYouTube:   true,
-			Browser:       "auto",
-			Keyring:       "GNOMEKEYRING",
-			PlayerClient:  "",
-			HistoryLimit:  50,
+			Audio:          "default",
+			PauseExisting:  true,
+			Notifications:  true,
+			UseCookies:     true,
+			XCookies:       false,
+			SyncYouTube:    true,
+			Browser:        "auto",
+			Keyring:        "GNOMEKEYRING",
+			PlayerClient:   "",
+			HistoryLimit:   50,
+			Autoplay:       true,
+			SingleInstance: true,
+			PlaylistPrompt: "ask",
+			HistoryMaxSize: "10MB",
 		},
 		Window: WindowConfig{
 			Workspace:       "special:scratchpad",
@@ -101,6 +111,16 @@ func LastURLPath() string {
 // HistoryPath returns the playback history JSON path.
 func HistoryPath() string {
 	return filepath.Join(HomeDir(), ".local", "state", "mpv", "omatube-history.json")
+}
+
+// QueuePath returns the active nested queue JSON path.
+func QueuePath() string {
+	return filepath.Join(HomeDir(), ".local", "state", "mpv", "omatube-queue.json")
+}
+
+// QueueLockPath returns the advisory flock file path for omatube-queue.json.
+func QueueLockPath() string {
+	return filepath.Join(HomeDir(), ".local", "state", "mpv", "omatube-queue.lock")
 }
 
 // MpvLogPath returns the mpv session log path.
@@ -146,6 +166,16 @@ func LoadConfig() Config {
 		applyStr(sec, "keyring", &cfg.Playback.Keyring)
 		applyStr(sec, "player_client", &cfg.Playback.PlayerClient)
 		applyInt(sec, "history_limit", 0, &cfg.Playback.HistoryLimit)
+		applyBool(sec, "autoplay", &cfg.Playback.Autoplay)
+		applyBool(sec, "single_instance", &cfg.Playback.SingleInstance)
+		applyStr(sec, "playlist_prompt", &cfg.Playback.PlaylistPrompt)
+		applyStr(sec, "history_max_size", &cfg.Playback.HistoryMaxSize)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Playback.PlaylistPrompt)) {
+	case "ask", "playlist", "video":
+		cfg.Playback.PlaylistPrompt = strings.ToLower(strings.TrimSpace(cfg.Playback.PlaylistPrompt))
+	default:
+		cfg.Playback.PlaylistPrompt = "ask"
 	}
 	if sec, ok := parsed["window"]; ok {
 		applyStr(sec, "workspace", &cfg.Window.Workspace)
@@ -364,4 +394,67 @@ func stripInlineComment(raw string) string {
 		}
 	}
 	return strings.TrimSpace(raw)
+}
+
+var byteSizeRe = regexp.MustCompile(`(?i)^\s*([0-9]+(?:\.[0-9]+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib)?\s*$`)
+
+// ParseByteSize parses strings like "0", "512KB", "10MB", "1GB" into bytes (1024-based).
+func ParseByteSize(raw string) (int64, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	m := byteSizeRe.FindStringSubmatch(s)
+	if m == nil {
+		return 0, fmt.Errorf("invalid size %q", raw)
+	}
+	val, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || val < 0 {
+		return 0, fmt.Errorf("invalid size %q", raw)
+	}
+	var mult float64 = 1
+	switch strings.ToLower(m[2]) {
+	case "", "b":
+		mult = 1
+	case "k", "kb", "kib":
+		mult = 1024
+	case "m", "mb", "mib":
+		mult = 1024 * 1024
+	case "g", "gb", "gib":
+		mult = 1024 * 1024 * 1024
+	}
+	return int64(val * mult), nil
+}
+
+var ageTokenRe = regexp.MustCompile(`(?i)^\s*([0-9]+)\s*([wdhms])\s*$`)
+
+// ParseAgeDuration parses human age strings such as "1w", "7d", "24h", "30m", "60s".
+func ParseAgeDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if m := ageTokenRe.FindStringSubmatch(s); m != nil {
+		n, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("invalid duration %q", raw)
+		}
+		switch strings.ToLower(m[2]) {
+		case "w":
+			return time.Duration(n) * 7 * 24 * time.Hour, nil
+		case "d":
+			return time.Duration(n) * 24 * time.Hour, nil
+		case "h":
+			return time.Duration(n) * time.Hour, nil
+		case "m":
+			return time.Duration(n) * time.Minute, nil
+		case "s":
+			return time.Duration(n) * time.Second, nil
+		}
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid duration %q", raw)
+	}
+	return d, nil
 }

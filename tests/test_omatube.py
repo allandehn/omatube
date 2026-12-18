@@ -396,6 +396,10 @@ class TestOmatube(unittest.TestCase):
                 uwsm_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
                 uwsm_stub.chmod(0o755)
 
+                cfg_dir = runtime / ".config" / "omatube"
+                cfg_dir.mkdir(parents=True, exist_ok=True)
+                (cfg_dir / "config.toml").write_text("[playback]\nsingle_instance = false\n", encoding="utf-8")
+
                 env = os.environ.copy()
                 env["HOME"] = tmp
                 env["XDG_RUNTIME_DIR"] = tmp
@@ -2024,6 +2028,256 @@ class TestOmatube(unittest.TestCase):
                 capture_output=True, text=True, check=True,
             )
             self.assertEqual(piped_check.stdout.strip(), "MAIN")
+
+    def test_console_engine_queue_playlists_and_history_age(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            stub_bin = tmp_path / "stub-bin"
+            stub_bin.mkdir(parents=True, exist_ok=True)
+
+            # Stub yt-dlp for flat playlist JSON expansion and watch?v=...&list=...
+            ytdlp_stub = stub_bin / "yt-dlp"
+            ytdlp_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, sys\n"
+                "print(json.dumps({\n"
+                "  'title': 'Console Playlist',\n"
+                "  'entries': [\n"
+                "    {'id': 'vid11111111', 'title': 'First Track', 'duration': 60.0},\n"
+                "    {'id': 'vid22222222', 'title': 'Second Track', 'duration': 90.0},\n"
+                "    {'id': 'vid33333333', 'title': 'Third Track', 'duration': 120.0},\n"
+                "  ]\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            ytdlp_stub.chmod(0o755)
+
+            cfg_dir = tmp_path / ".config" / "omatube"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "config.toml").write_text(
+                "[playback]\nuse_cookies = false\nnotifications = false\n",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+            # 1. Queue videos and playlists via CLI
+            subprocess.run(
+                [str(OMATUBE_BIN), "--queue", "https://youtu.be/aaaaaaaaaaa?t=10"],
+                env=env, check=True, stdout=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [str(OMATUBE_BIN), "--queue", "https://music.youtube.com/playlist?list=OLAK5uy_testlist"],
+                env=env, check=True, stdout=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [str(OMATUBE_BIN), "--play-next", "https://youtu.be/bbbbbbbbbbb"],
+                env=env, check=True, stdout=subprocess.DEVNULL,
+            )
+
+            q_list = json.loads(subprocess.check_output(
+                [str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True
+            ))
+            nodes = q_list["nodes"]
+            self.assertEqual(len(nodes), 3)
+            self.assertEqual(nodes[0]["url"], "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+            self.assertEqual(nodes[1]["url"], "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+            self.assertEqual(nodes[2]["kind"], "playlist")
+            self.assertEqual(nodes[2]["title"], "Console Playlist")
+            self.assertEqual(len(nodes[2]["items"]), 3)
+
+            # queue status --json works even without mpv running
+            status = json.loads(subprocess.check_output(
+                [str(OMATUBE_BIN), "queue", "status", "--json"], env=env, text=True
+            ))
+            self.assertEqual(status["queue_count"], 3)
+            self.assertFalse(status["player"]["running"])
+
+            # Stub mpv so queue next / prev / remove can be exercised without spawning GUI
+            mpv_log = tmp_path / "mpv-stub-calls.jsonl"
+            mpv_stub = stub_bin / "mpv"
+            mpv_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, pathlib, sys\n"
+                f"with pathlib.Path({str(mpv_log)!r}).open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            mpv_stub.chmod(0o755)
+            uwsm_stub = stub_bin / "uwsm-app"
+            uwsm_stub.write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+            uwsm_stub.chmod(0o755)
+
+            subprocess.run([str(OMATUBE_BIN), "queue", "next"], env=env, check=True)
+            subprocess.run([str(OMATUBE_BIN), "queue", "prev"], env=env, check=True)
+            mpv_calls = [json.loads(l) for l in mpv_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual(len(mpv_calls), 2)
+            self.assertEqual(mpv_calls[0][-1], "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+            self.assertEqual(mpv_calls[1][-1], "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+
+            # Remove second item, then clear
+            subprocess.run([str(OMATUBE_BIN), "queue", "remove", nodes[1]["id"]], env=env, check=True)
+            q_after_rm = json.loads(subprocess.check_output(
+                [str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True
+            ))
+            self.assertEqual(len(q_after_rm["nodes"]), 2)
+            subprocess.run([str(OMATUBE_BIN), "queue", "clear"], env=env, check=True, stdout=subprocess.DEVNULL)
+            q_cleared = json.loads(subprocess.check_output(
+                [str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True
+            ))
+            self.assertEqual(len(q_cleared["nodes"]), 0)
+
+            # 2. Mixed watch?v=...&list=... expansion via --single (dry-run) and --internal-expand-playlist
+            dry_single = subprocess.check_output(
+                [str(OMATUBE_BIN), "--dry-run", "--single", "https://www.youtube.com/watch?v=vid22222222&list=PLxyz"],
+                env=env, text=True,
+            )
+            self.assertIn("https://www.youtube.com/watch?v=vid22222222", dry_single)
+            self.assertIn("--idle=yes", dry_single)
+
+            dry_pl = subprocess.check_output(
+                [str(OMATUBE_BIN), "--dry-run", "--playlist", "https://www.youtube.com/watch?v=vid22222222&list=PLxyz"],
+                env=env, text=True,
+            )
+            self.assertIn("playlist", dry_pl)
+
+            # Background expander merges tracks and points CurrentIndex at vid22222222 (index 1)
+            q_file = tmp_path / ".local" / "state" / "mpv" / "omatube-queue.json"
+            q_file.parent.mkdir(parents=True, exist_ok=True)
+            q_file.write_text(json.dumps({
+                "version": 1,
+                "active_node_id": "pl_expand",
+                "active_track_id": "t_seed",
+                "nodes": [{
+                    "id": "pl_expand",
+                    "kind": "playlist",
+                    "url": "https://www.youtube.com/playlist?list=PLxyz",
+                    "title": "Loading playlist…",
+                    "source": "youtube",
+                    "expanding": True,
+                    "current_index": 0,
+                    "items": [{
+                        "id": "t_seed",
+                        "url": "https://www.youtube.com/watch?v=vid22222222",
+                        "title": "https://www.youtube.com/watch?v=vid22222222",
+                        "pos": 15,
+                    }],
+                }],
+            }), encoding="utf-8")
+            subprocess.run(
+                [
+                    str(OMATUBE_BIN), "--internal-expand-playlist",
+                    "--node-id=pl_expand",
+                    "--playlist-url=https://www.youtube.com/playlist?list=PLxyz",
+                    "--initial-video=vid22222222",
+                ],
+                env=env, check=True,
+            )
+            q_exp = json.loads(q_file.read_text(encoding="utf-8"))
+            self.assertFalse(q_exp["nodes"][0].get("expanding", False))
+            self.assertEqual(q_exp["nodes"][0]["current_index"], 1)
+            self.assertEqual(len(q_exp["nodes"][0]["items"]), 3)
+            self.assertEqual(q_exp["nodes"][0]["items"][1]["id"], "t_seed")
+
+            # 3. Age-based --history-clear 1w and history list --json
+            hist_file = tmp_path / ".local" / "state" / "mpv" / "omatube-history.json"
+            wl_dir = tmp_path / ".local" / "state" / "mpv" / "watch_later"
+            wl_dir.mkdir(parents=True, exist_ok=True)
+            wl_marker = wl_dir / hashlib.md5(b"https://www.youtube.com/watch?v=old11111111").hexdigest().upper()
+            wl_marker.write_text("start=42\n", encoding="utf-8")
+
+            now_ts = time.time()
+            hist_file.write_text(json.dumps([
+                {"url": "https://www.youtube.com/watch?v=new11111111", "title": "Fresh Video", "pos": 10, "played_at": now_ts - 3600, "source": "youtube"},
+                {"url": "https://www.youtube.com/watch?v=old11111111", "title": "Old Video", "pos": 42, "played_at": now_ts - 14 * 86400, "source": "youtube"},
+            ]), encoding="utf-8")
+
+            dry_age = subprocess.check_output(
+                [str(OMATUBE_BIN), "--history-clear", "1w", "--dry-run"], env=env, text=True
+            )
+            self.assertIn("would remove 1 entry older than 1w", dry_age)
+            self.assertEqual(len(json.loads(hist_file.read_text(encoding="utf-8"))), 2)
+
+            subprocess.run([str(OMATUBE_BIN), "--history-clear", "1w"], env=env, check=True, stdout=subprocess.DEVNULL)
+            hist_listed = json.loads(subprocess.check_output(
+                [str(OMATUBE_BIN), "history", "list", "--json"], env=env, text=True
+            ))
+            self.assertEqual(len(hist_listed), 1)
+            self.assertEqual(hist_listed[0]["title"], "Fresh Video")
+            self.assertTrue(wl_marker.exists())
+
+            # 4. Real headless mpv EOF -> Inbox-Zero prune -> IPC loadfile -> final EOF exits cleanly
+            if not shutil.which("mpv"):
+                return
+
+            with tempfile.TemporaryDirectory() as mpv_tmp:
+                mpv_root = pathlib.Path(mpv_tmp)
+                (mpv_root / ".config" / "omatube").mkdir(parents=True, exist_ok=True)
+                (mpv_root / ".config" / "omatube" / "config.toml").write_text(
+                    "[playback]\nuse_cookies = false\nnotifications = false\nautoplay = true\nsingle_instance = true\n",
+                    encoding="utf-8",
+                )
+                mpv_state = mpv_root / ".local" / "state" / "mpv"
+                mpv_state.mkdir(parents=True, exist_ok=True)
+                sock_dir = mpv_root / "mpv-youtube"
+                sock_dir.mkdir(parents=True, exist_ok=True)
+                sock_path = sock_dir / "engine.sock"
+
+                item1_url = "av://lavfi:color=c=black:s=16x16:d=0.6"
+                item2_url = "av://lavfi:color=c=blue:s=16x16:d=0.6"
+                mpv_q_file = mpv_state / "omatube-queue.json"
+                mpv_q_file.write_text(json.dumps({
+                    "version": 1,
+                    "active_node_id": "v_one",
+                    "nodes": [
+                        {"id": "v_one", "kind": "video", "url": item1_url, "title": "Clip 1", "source": "other"},
+                        {"id": "v_two", "kind": "video", "url": item2_url, "title": "Clip 2", "source": "other"},
+                    ],
+                }), encoding="utf-8")
+
+                mpv_env = os.environ.copy()
+                mpv_env["HOME"] = mpv_tmp
+                mpv_env["XDG_RUNTIME_DIR"] = mpv_tmp
+
+                proc = subprocess.Popen(
+                    [
+                        "mpv",
+                        "--vo=null",
+                        "--ao=null",
+                        "--no-terminal",
+                        "--idle=yes",
+                        f"--script={LUA_SCRIPT}",
+                        f"--input-ipc-server={sock_path}",
+                        "--script-opts-append=omatube-active=yes",
+                        "--script-opts-append=omatube-notifications=no",
+                        "--script-opts-append=omatube-queue_active=yes",
+                        f"--script-opts-append=omatube-omatube_bin={OMATUBE_BIN}",
+                        f"--script-opts-append=omatube-ipc_socket={sock_path}",
+                        "--script-opts-append=omatube-node_id=v_one",
+                        item1_url,
+                    ],
+                    env=mpv_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    rc = proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _, stderr_out = proc.communicate()
+                    self.fail(f"mpv did not exit cleanly after final queue EOF; queue={mpv_q_file.read_text()} stderr={stderr_out}")
+
+                _, stderr_out = proc.communicate()
+                self.assertEqual(rc, 0, msg=f"stderr={stderr_out}")
+                self.assertNotIn("youtube-progress-sync", stderr_out)
+                final_q = json.loads(mpv_q_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(final_q["nodes"]), 0)
+                self.assertEqual(final_q.get("active_node_id", ""), "")
+
 
 
 if __name__ == "__main__":

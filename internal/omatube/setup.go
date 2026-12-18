@@ -486,8 +486,8 @@ func CmdRemove(noReload bool) int {
 	fmt.Println("omatube configuration removed.")
 	fmt.Println(
 		"Kept user config (~/.config/omatube/config.toml) and local state " +
-			"(~/.local/state/mpv/omatube-history.json, ~/.local/state/mpv/last-youtube-url, " +
-			"~/.local/state/mpv/watch_later/).",
+			"(~/.local/state/mpv/omatube-history.json, ~/.local/state/mpv/omatube-queue.json, " +
+			"~/.local/state/mpv/last-youtube-url, ~/.local/state/mpv/watch_later/).",
 	)
 	return 0
 }

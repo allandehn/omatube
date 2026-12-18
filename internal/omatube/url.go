@@ -11,6 +11,7 @@ import (
 
 var (
 	VideoIDRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+	PlaylistIDRe   = regexp.MustCompile(`^[A-Za-z0-9_-]{2,}$`)
 	YTResumableRe  = regexp.MustCompile(`^https://www\.youtube\.com/watch\?v=[A-Za-z0-9_-]{11}$`)
 	XUserRe        = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 	XStatusIDRe    = regexp.MustCompile(`^[0-9]+$`)
@@ -19,6 +20,30 @@ var (
 	XResumableRe   = regexp.MustCompile(`^https://x\.com/(?:[A-Za-z0-9_]+/status/[0-9]+(?:/video/[0-9]+)?|i/broadcasts/[A-Za-z0-9_-]+)$`)
 	HMSRe          = regexp.MustCompile(`(?i)^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s?)?$`)
 )
+
+// URLKind classifies an input URL for queue/playlist handling.
+type URLKind string
+
+const (
+	URLKindVideo           URLKind = "video"
+	URLKindPlaylist        URLKind = "playlist"
+	URLKindVideoInPlaylist URLKind = "video_in_playlist"
+	URLKindX               URLKind = "x"
+	URLKindOther           URLKind = "other"
+)
+
+// ParsedMediaURL holds classification and canonical URLs for an input media URL.
+type ParsedMediaURL struct {
+	Raw          string
+	CanonicalURL string
+	VideoURL     string
+	PlaylistURL  string
+	VideoID      string
+	PlaylistID   string
+	Provider     string
+	StartSeconds *float64
+	Kind         URLKind
+}
 
 var youtubeHosts = map[string]bool{
 	"youtu.be":             true,
@@ -251,4 +276,101 @@ func ValidateHistoryURL(raw string) (string, bool) {
 		return "", false
 	}
 	return canon, true
+}
+
+// ClassifyURL inspects rawURL and identifies video, playlist, mixed video+list, YouTube Music, or X URLs.
+func ClassifyURL(rawURL string) ParsedMediaURL {
+	out := ParsedMediaURL{
+		Raw:          rawURL,
+		CanonicalURL: rawURL,
+		VideoURL:     rawURL,
+		Provider:     "other",
+		Kind:         URLKindOther,
+	}
+
+	if IsYouTubeURL(rawURL) {
+		out.Provider = "youtube"
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return out
+		}
+		rawHost := strings.ToLower(u.Hostname())
+		if strings.HasPrefix(rawHost, "music.") {
+			out.Provider = "youtube_music"
+		}
+		host := trimHostPrefixes(rawHost, "www.", "m.", "music.")
+		segments := nonEmptySegments(u.Path)
+		qs, _ := url.ParseQuery(u.RawQuery)
+
+		var videoID string
+		if host == "youtu.be" {
+			if len(segments) > 0 && VideoIDRe.MatchString(segments[0]) {
+				videoID = segments[0]
+			}
+		} else {
+			if u.Path == "/watch" || (len(segments) == 0 && qs.Has("v")) {
+				cand := qs.Get("v")
+				if cand != "" && VideoIDRe.MatchString(cand) {
+					videoID = cand
+				}
+			} else if len(segments) >= 2 {
+				switch segments[0] {
+				case "shorts", "live", "embed", "v":
+					if VideoIDRe.MatchString(segments[1]) {
+						videoID = segments[1]
+					}
+				}
+			}
+		}
+
+		var playlistID string
+		if cand := qs.Get("list"); cand != "" && PlaylistIDRe.MatchString(cand) {
+			playlistID = cand
+		}
+
+		if videoID != "" {
+			fragQS, _ := url.ParseQuery(u.Fragment)
+			rawTS := qs.Get("t")
+			if rawTS == "" {
+				rawTS = qs.Get("start")
+			}
+			if rawTS == "" {
+				rawTS = fragQS.Get("t")
+			}
+			out.VideoID = videoID
+			out.StartSeconds = ParseTimestamp(rawTS)
+			out.VideoURL = "https://www.youtube.com/watch?v=" + videoID
+			out.CanonicalURL = out.VideoURL
+		}
+		if playlistID != "" {
+			out.PlaylistID = playlistID
+			playlistHost := "www.youtube.com"
+			if out.Provider == "youtube_music" {
+				playlistHost = "music.youtube.com"
+			}
+			out.PlaylistURL = "https://" + playlistHost + "/playlist?list=" + playlistID
+		}
+
+		switch {
+		case videoID != "" && playlistID != "":
+			out.Kind = URLKindVideoInPlaylist
+		case playlistID != "":
+			out.Kind = URLKindPlaylist
+			out.CanonicalURL = out.PlaylistURL
+			out.VideoURL = ""
+		case videoID != "":
+			out.Kind = URLKindVideo
+		}
+		return out
+	}
+
+	if IsXURL(rawURL) {
+		out.Provider = "x"
+		out.Kind = URLKindX
+		out.CanonicalURL = NormalizeXURL(rawURL)
+		out.VideoURL = out.CanonicalURL
+		return out
+	}
+
+	return out
 }

@@ -217,3 +217,62 @@ func PickHistoryEntry(entries []HistoryEntry, now *float64, allowRemove bool) Pi
 	Notify("Omatube", "No menu picker found (omarchy-menu-select, walker, or fzf)", "normal", true, "", false, nil)
 	return PickResult{}
 }
+
+// PickPlaylistChoice asks the user whether a mixed video+playlist URL should load the playlist or only the single video.
+func PickPlaylistChoice(parsed ParsedMediaURL) string {
+	type choiceRow struct {
+		glyph   string
+		label   string
+		subtext string
+		value   string
+	}
+	choices := []choiceRow{
+		{"󰐑", "Play whole playlist", "Queue all items and start at this video", "playlist"},
+		{"󰐊", "Play this video only", "Open only the single video", "video"},
+	}
+
+	if _, err := exec.LookPath("omarchy-menu-select"); err == nil {
+		lines := make([]string, 0, len(choices))
+		keyMap := make(map[string]string, len(choices))
+		for _, c := range choices {
+			lines = append(lines, fmt.Sprintf("%s\t%s\t%s", c.glyph, c.label, c.subtext))
+			keyMap[fmt.Sprintf("%s\t%s", c.label, c.subtext)] = c.value
+		}
+		stdout, ok := runPickerCmd(
+			strings.Join(lines, "\n")+"\n",
+			"omarchy-menu-select", "Playlist URL Detected", "--", "--width", "620", "--maxheight", "260",
+		)
+		if !ok {
+			return ""
+		}
+		return keyMap[strings.TrimRight(stdout, "\r\n")]
+	}
+
+	plainLines := make([]string, 0, len(choices))
+	plainMap := make(map[string]string, len(choices))
+	for _, c := range choices {
+		line := fmt.Sprintf("%s  %s — %s", c.glyph, c.label, c.subtext)
+		plainLines = append(plainLines, line)
+		plainMap[line] = c.value
+	}
+	stdinText := strings.Join(plainLines, "\n") + "\n"
+
+	if _, err := exec.LookPath("walker"); err == nil {
+		stdout, ok := runPickerCmd(stdinText, "walker", "--dmenu", "-p", "Playlist URL Detected")
+		if !ok {
+			return ""
+		}
+		return plainMap[strings.TrimRight(stdout, "\r\n")]
+	}
+
+	if _, err := exec.LookPath("fzf"); err == nil {
+		stdout, ok := runPickerCmd(stdinText, "fzf", "--prompt", "Playlist > ", "--height", "30%", "--reverse")
+		if !ok {
+			return ""
+		}
+		return plainMap[strings.TrimRight(stdout, "\r\n")]
+	}
+
+	Notify("Omatube", "No menu picker found (omarchy-menu-select, walker, or fzf)", "normal", true, "", false, nil)
+	return ""
+}

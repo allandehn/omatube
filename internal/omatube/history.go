@@ -31,14 +31,14 @@ var (
 
 // HistoryEntry represents one item loaded from playback history or the legacy seed file.
 type HistoryEntry struct {
-	URL           string
-	Title         string
-	Pos           float64
-	Duration      *float64
-	Finished      bool
-	PlayedAt      float64
-	Source        string
-	HasWatchLater bool
+	URL           string   `json:"url"`
+	Title         string   `json:"title"`
+	Pos           float64  `json:"pos"`
+	Duration      *float64 `json:"duration,omitempty"`
+	Finished      bool     `json:"finished"`
+	PlayedAt      float64  `json:"played_at"`
+	Source        string   `json:"source,omitempty"`
+	HasWatchLater bool     `json:"-"`
 }
 
 // HistoryMenuRow represents one formatted menu row.
@@ -543,4 +543,142 @@ func ClearHistory(dryRun bool) (int, []string) {
 		existingFiles[0], existingFiles[1] = existingFiles[1], existingFiles[0]
 	}
 	return count, existingFiles
+}
+
+// WriteHistoryAtomic writes entries to omatube-history.json, enforcing count and byte-size caps.
+func WriteHistoryAtomic(entries []HistoryEntry, limit int, maxSizeBytes int64) error {
+	path := HistoryPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if limit > 0 && len(entries) > limit {
+		entries = entries[:limit]
+	}
+	if entries == nil {
+		entries = []HistoryEntry{}
+	}
+	encoded, err := json.Marshal(entries)
+	if err != nil {
+		return err
+	}
+	if maxSizeBytes > 0 {
+		for len(entries) > 0 && int64(len(encoded)+1) > maxSizeBytes {
+			entries = entries[:len(entries)-1]
+			encoded, err = json.Marshal(entries)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	tmpPath := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmpPath, append(encoded, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+// RecordHistoryEntry upserts an entry at the front of omatube-history.json and enforces limits.
+func RecordHistoryEntry(entry HistoryEntry, limit int, maxSizeBytes int64) error {
+	if limit <= 0 {
+		return nil
+	}
+	canon, ok := ValidateHistoryURL(entry.URL)
+	if !ok {
+		return nil
+	}
+	if entry.PlayedAt <= 0 {
+		entry.PlayedAt = nowUnixFloat()
+	}
+	entry.URL = canon
+	entry.Title = SanitizeTitle(entry.Title, canon)
+	entry.Source = entrySource(canon, entry.Source)
+	if entry.Pos < 0 {
+		entry.Pos = 0
+	}
+
+	existing := LoadHistory(nil, false)
+	kept := make([]HistoryEntry, 0, len(existing)+1)
+	for _, old := range existing {
+		if old.URL == canon {
+			if entry.Title == canon && old.Title != "" {
+				entry.Title = old.Title
+			}
+			if entry.Duration == nil && old.Duration != nil {
+				d := *old.Duration
+				entry.Duration = &d
+			}
+			continue
+		}
+		kept = append(kept, old)
+	}
+	updated := append([]HistoryEntry{entry}, kept...)
+	if err := WriteHistoryAtomic(updated, limit, maxSizeBytes); err != nil {
+		return err
+	}
+	if IsResumableURL(canon) {
+		SaveLastYouTubeURL(canon)
+	}
+	return nil
+}
+
+// ClearHistoryOlderThan removes history entries older than maxAge without touching watch_later.
+func ClearHistoryOlderThan(maxAge time.Duration, dryRun bool, now *float64) (int, int) {
+	path := HistoryPath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0
+	}
+	var rawItems []json.RawMessage
+	if json.Unmarshal(data, &rawItems) != nil || rawItems == nil {
+		return 0, 0
+	}
+	ref := nowUnixFloat()
+	if now != nil {
+		ref = *now
+	}
+	cutoff := ref - maxAge.Seconds()
+	kept := make([]json.RawMessage, 0, len(rawItems))
+	removed := 0
+	var keptURLs []string
+	for _, raw := range rawItems {
+		var item map[string]any
+		if json.Unmarshal(raw, &item) == nil && item != nil {
+			playedAt, hasTS := jsonFloat(item, "played_at")
+			if hasTS && playedAt > 0 && playedAt < cutoff {
+				removed++
+				continue
+			}
+			if canon, ok := ValidateHistoryURL(jsonString(item, "url")); ok && IsResumableURL(canon) {
+				keptURLs = append(keptURLs, canon)
+			}
+		}
+		kept = append(kept, raw)
+	}
+	if !dryRun && removed > 0 {
+		if encoded, err := json.Marshal(kept); err == nil {
+			tmpPath := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+			if writeErr := os.WriteFile(tmpPath, append(encoded, '\n'), 0o644); writeErr == nil {
+				_ = os.Rename(tmpPath, path)
+			}
+		}
+		lastURL := ReadLastYouTubeURL()
+		if lastURL != "" {
+			canonLast, _ := NormalizeURL(lastURL)
+			found := false
+			for _, ku := range keptURLs {
+				if ku == lastURL || ku == canonLast {
+					found = true
+					break
+				}
+			}
+			if !found {
+				if len(keptURLs) > 0 {
+					SaveLastYouTubeURL(keptURLs[0])
+				} else {
+					_ = os.Remove(LastURLPath())
+				}
+			}
+		}
+	}
+	return removed, len(kept)
 }
