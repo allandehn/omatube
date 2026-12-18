@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "allandehn.omatube",
+  "name": "Omatube Console",
+  "version": "0.3.2",
+  "author": "allandehn",
+  "description": "Keyboard-driven media queue, playlist, and history console for omatube",
+  "kinds": [
+    "overlay"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "overlay": "Console.qml"
+  }
+}

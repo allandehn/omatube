@@ -3,6 +3,7 @@ package omatube
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -91,5 +92,41 @@ history_max_size = "2MB"
 	cfg2 := LoadConfig()
 	if cfg2.Playback.PlaylistPrompt != "ask" {
 		t.Fatalf("expected fallback 'ask', got %q", cfg2.Playback.PlaylistPrompt)
+	}
+}
+
+func TestSetPlaybackBoolPreservesComments(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	cfgDir := filepath.Join(tmp, ".config", "omatube")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := "# top comment\n[playback]\nautoplay = true  # auto advance\n\n[window]\nwidth = 1600\n"
+	cfgFile := ConfigPath()
+	if err := os.WriteFile(cfgFile, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetPlaybackBool("autoplay", false); err != nil {
+		t.Fatalf("SetPlaybackBool(false) failed: %v", err)
+	}
+	gotText, _ := os.ReadFile(cfgFile)
+	s := string(gotText)
+	if !strings.Contains(s, "# top comment") || !strings.Contains(s, "# auto advance") || !strings.Contains(s, "width = 1600") {
+		t.Fatalf("comments or unrelated section lost:\n%s", s)
+	}
+	cfg := LoadConfig()
+	if cfg.Playback.Autoplay != false || cfg.Window.Width != 1600 {
+		t.Fatalf("unexpected parsed config after SetPlaybackBool: %+v", cfg)
+	}
+
+	// Inserting a missing key inside [playback] preserves [window] after it.
+	if err := SetPlaybackBool("notifications", false); err != nil {
+		t.Fatalf("SetPlaybackBool(notifications) failed: %v", err)
+	}
+	cfg2 := LoadConfig()
+	if cfg2.Playback.Notifications != false || cfg2.Window.Width != 1600 {
+		t.Fatalf("unexpected parsed config after insert: %+v", cfg2)
 	}
 }

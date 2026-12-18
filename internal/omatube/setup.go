@@ -1,6 +1,7 @@
 package omatube
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -154,6 +155,27 @@ func MaybeReloadHyprland(noReload bool) {
 	}
 }
 
+func maybeSyncShellPlugin(enable bool, noReload bool) {
+	if noReload {
+		return
+	}
+	if _, err := exec.LookPath("omarchy-shell"); err != nil {
+		return
+	}
+	runShell := func(args ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, "omarchy-shell", args...).Run()
+	}
+	if enable {
+		runShell("shell", "rescanPlugins")
+		runShell("shell", "enablePlugin", PluginID, "{}")
+	} else {
+		runShell("shell", "disablePlugin", PluginID)
+		runShell("shell", "rescanPlugins")
+	}
+}
+
 // BuildHyprlandRule generates the omatube Hyprland Lua window rule (with optional cascade slots).
 func BuildHyprlandRule(win WindowConfig) string {
 	escapedClass := strings.ReplaceAll(AppID, ".", `\\.`)
@@ -290,6 +312,8 @@ func syncSymlink(src string, dst string, backupExisting bool) error {
 			if err := os.Remove(dst); err != nil {
 				return err
 			}
+		} else if info.IsDir() {
+			return fmt.Errorf("%s already exists as a directory", dst)
 		} else {
 			if backupExisting {
 				if err := BackupFile(dst); err != nil {
@@ -351,6 +375,16 @@ func runSetup() error {
 			filepath.Join(home, ".local", "share", "icons", "hicolor", "scalable", "apps", "omatube-symbolic.svg"),
 			true,
 		); err != nil {
+			return err
+		}
+	}
+
+	srcPlugin := ShareFile(filepath.Join("omarchy-plugin", PluginID))
+	if info, err := os.Stat(srcPlugin); err == nil && info.IsDir() {
+		dstPlugin := PluginDir()
+		if dstInfo, lerr := os.Lstat(dstPlugin); lerr == nil && dstInfo.Mode()&os.ModeSymlink == 0 && dstInfo.IsDir() {
+			fmt.Fprintf(os.Stderr, "omatube: warning: %s already exists as a directory; leaving it untouched\n", dstPlugin)
+		} else if err := syncSymlink(srcPlugin, dstPlugin, true); err != nil {
 			return err
 		}
 	}
@@ -431,6 +465,7 @@ func CmdSetup(noReload bool) int {
 		return 1
 	}
 	MaybeReloadHyprland(noReload)
+	maybeSyncShellPlugin(true, noReload)
 	fmt.Println("omatube setup complete.")
 	return 0
 }
@@ -451,6 +486,21 @@ func runRemove() error {
 	if info, err := os.Lstat(dstIcon); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		if resolved, err := filepath.EvalSymlinks(dstIcon); err == nil && filepath.Base(resolved) == "omatube-symbolic.svg" {
 			if err := os.Remove(dstIcon); err != nil {
+				return err
+			}
+		}
+	}
+
+	dstPlugin := PluginDir()
+	if info, err := os.Lstat(dstPlugin); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		shouldRemove := false
+		if resolved, rerr := filepath.EvalSymlinks(dstPlugin); rerr == nil {
+			shouldRemove = filepath.Base(resolved) == PluginID
+		} else if target, rerr := os.Readlink(dstPlugin); rerr == nil {
+			shouldRemove = filepath.Base(filepath.Clean(target)) == PluginID
+		}
+		if shouldRemove {
+			if err := os.Remove(dstPlugin); err != nil {
 				return err
 			}
 		}
@@ -483,6 +533,7 @@ func CmdRemove(noReload bool) int {
 		return 1
 	}
 	MaybeReloadHyprland(noReload)
+	maybeSyncShellPlugin(false, noReload)
 	fmt.Println("omatube configuration removed.")
 	fmt.Println(
 		"Kept user config (~/.config/omatube/config.toml) and local state " +

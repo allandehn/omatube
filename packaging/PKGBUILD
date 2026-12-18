@@ -1,6 +1,6 @@
 # Maintainer: Allan Dehn <allandehn@proton.me>
 pkgname=omatube
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc='Scratchpad YouTube & X mpv player with clipboard launch, local resume, and YouTube progress sync'
 arch=('x86_64' 'aarch64')
@@ -64,6 +64,10 @@ package() {
   install -Dm644 share/config.toml "$pkgdir/usr/share/omatube/config.toml"
   install -Dm644 share/omatube-symbolic.svg "$pkgdir/usr/share/omatube/omatube-symbolic.svg"
   install -Dm644 share/omatube-symbolic.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/omatube-symbolic.svg"
+  install -Dm644 share/omarchy-plugin/allandehn.omatube/manifest.json "$pkgdir/usr/share/omatube/omarchy-plugin/allandehn.omatube/manifest.json"
+  install -Dm644 share/omarchy-plugin/allandehn.omatube/Console.qml "$pkgdir/usr/share/omatube/omarchy-plugin/allandehn.omatube/Console.qml"
+  install -Dm644 share/omarchy-plugin/allandehn.omatube/ConsoleModel.js "$pkgdir/usr/share/omatube/omarchy-plugin/allandehn.omatube/ConsoleModel.js"
+  install -Dm644 share/omarchy-plugin/allandehn.omatube/i18n/en.json "$pkgdir/usr/share/omatube/omarchy-plugin/allandehn.omatube/i18n/en.json"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

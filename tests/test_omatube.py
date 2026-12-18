@@ -20,6 +20,7 @@ OMATUBE_BIN = pathlib.Path(os.environ.get("OMATUBE_BIN") or (REPO_ROOT / "bin" /
 OMATUBE_SYNC_BIN = REPO_ROOT / "bin" / "omatube-sync"
 LUA_SCRIPT = REPO_ROOT / "share" / "youtube-progress-sync.lua"
 ICON_SVG = REPO_ROOT / "share" / "omatube-symbolic.svg"
+PLUGIN_DIR = REPO_ROOT / "share" / "omarchy-plugin" / "allandehn.omatube"
 INSTALL_SCRIPT = REPO_ROOT / "install.sh"
 RELEASE_SCRIPT = REPO_ROOT / "scripts" / "release.sh"
 
@@ -265,6 +266,10 @@ class TestOmatube(unittest.TestCase):
             self.assertTrue(icon_link.is_symlink())
             self.assertEqual(icon_link.resolve(), ICON_SVG.resolve())
 
+            plugin_link = home / ".config/omarchy/plugins/allandehn.omatube"
+            self.assertTrue(plugin_link.is_symlink())
+            self.assertEqual(plugin_link.resolve(), PLUGIN_DIR.resolve())
+
             first_mpv = mpv_conf.read_text(encoding="utf-8")
             first_input = input_conf.read_text(encoding="utf-8")
             first_hypr = hypr_conf.read_text(encoding="utf-8")
@@ -307,12 +312,28 @@ class TestOmatube(unittest.TestCase):
             self.assertIn("omatube-history.json", res_rm.stdout)
             self.assertFalse(lua_link.exists())
             self.assertFalse(icon_link.exists())
+            self.assertFalse(plugin_link.exists())
             self.assertTrue(cfg_file.exists())
             self.assertEqual(mpv_conf.read_text(encoding="utf-8"), "volume=80\n")
             self.assertEqual(input_conf.read_text(encoding="utf-8"), "SPACE cycle pause\n")
             self.assertEqual(hypr_conf.read_text(encoding="utf-8"), "-- existing user config\n")
             self.assertEqual(bindings_conf.read_text(encoding="utf-8"), "-- existing bindings\n")
             self.assertEqual((home / ".config/yt-dlp/config").read_text(encoding="utf-8"), "")
+
+        # Real directory already at ~/.config/omarchy/plugins/allandehn.omatube must be preserved (no .bak file, setup succeeds)
+        with tempfile.TemporaryDirectory() as real_tmp:
+            real_home = pathlib.Path(real_tmp)
+            real_plugin_dir = real_home / ".config/omarchy/plugins/allandehn.omatube"
+            real_plugin_dir.mkdir(parents=True, exist_ok=True)
+            (real_plugin_dir / "custom.qml").write_text("// user files\n", encoding="utf-8")
+            real_env = os.environ.copy()
+            real_env["HOME"] = real_tmp
+            subprocess.run([str(OMATUBE_BIN), "setup", "--no-reload"], env=real_env, check=True, capture_output=True)
+            self.assertTrue(real_plugin_dir.is_dir() and not real_plugin_dir.is_symlink())
+            self.assertEqual((real_plugin_dir / "custom.qml").read_text(encoding="utf-8"), "// user files\n")
+            self.assertEqual(list(real_plugin_dir.parent.glob("*.bak.*")), [])
+            subprocess.run([str(OMATUBE_BIN), "remove", "--no-reload"], env=real_env, check=True, capture_output=True)
+            self.assertTrue(real_plugin_dir.is_dir() and (real_plugin_dir / "custom.qml").is_file())
 
         # Write error during setup (~/.config/mpv is a regular file) must fail non-zero and not claim success
         with tempfile.TemporaryDirectory() as err_tmp:
@@ -1485,6 +1506,9 @@ class TestOmatube(unittest.TestCase):
 
             env = os.environ.copy()
             env["HOME"] = tmp
+            env["XDG_CONFIG_HOME"] = str(home / ".config")
+            env["XDG_STATE_HOME"] = str(home / ".local" / "state")
+            env["XDG_DATA_HOME"] = str(home / ".local" / "share")
             env["XDG_RUNTIME_DIR"] = tmp
             env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
 
@@ -1722,6 +1746,9 @@ class TestOmatube(unittest.TestCase):
 
             env = os.environ.copy()
             env["HOME"] = tmp
+            env["XDG_CONFIG_HOME"] = str(home / ".config")
+            env["XDG_STATE_HOME"] = str(home / ".local" / "state")
+            env["XDG_DATA_HOME"] = str(home / ".local" / "share")
             env["XDG_RUNTIME_DIR"] = tmp
             env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
 
@@ -1815,6 +1842,9 @@ class TestOmatube(unittest.TestCase):
 
             env = os.environ.copy()
             env["HOME"] = tmp
+            env["XDG_CONFIG_HOME"] = str(home / ".config")
+            env["XDG_STATE_HOME"] = str(home / ".local" / "state")
+            env["XDG_DATA_HOME"] = str(home / ".local" / "share")
             env["XDG_RUNTIME_DIR"] = tmp
             env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
 
@@ -2061,6 +2091,9 @@ class TestOmatube(unittest.TestCase):
 
             env = os.environ.copy()
             env["HOME"] = tmp
+            env["XDG_CONFIG_HOME"] = str(tmp_path / ".config")
+            env["XDG_STATE_HOME"] = str(tmp_path / ".local" / "state")
+            env["XDG_DATA_HOME"] = str(tmp_path / ".local" / "share")
             env["XDG_RUNTIME_DIR"] = tmp
             env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
 
@@ -2248,11 +2281,15 @@ class TestOmatube(unittest.TestCase):
 
                 mpv_env = os.environ.copy()
                 mpv_env["HOME"] = mpv_tmp
+                mpv_env["XDG_CONFIG_HOME"] = str(mpv_root / ".config")
+                mpv_env["XDG_STATE_HOME"] = str(mpv_root / ".local" / "state")
+                mpv_env["XDG_DATA_HOME"] = str(mpv_root / ".local" / "share")
                 mpv_env["XDG_RUNTIME_DIR"] = mpv_tmp
 
                 proc = subprocess.Popen(
                     [
                         "mpv",
+                        "--no-config",
                         "--vo=null",
                         "--ao=null",
                         "--no-terminal",
@@ -2320,6 +2357,270 @@ class TestOmatube(unittest.TestCase):
             )
             res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
             self.assertEqual(res.stdout.strip(), "ARCHIVE_CONTAINS_OK")
+
+    def test_quickshell_plugin_manifest_and_console_model_js(self):
+        manifest_path = PLUGIN_DIR / "manifest.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["id"], "allandehn.omatube")
+        self.assertEqual(manifest["kinds"], ["overlay"])
+        self.assertEqual(manifest["entryPoints"]["overlay"], "Console.qml")
+
+        if shutil.which("omarchy"):
+            res = subprocess.run(
+                ["omarchy", "plugin", "validate", str(PLUGIN_DIR)],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        # Ensure every QML Text item explicitly enforces PlainText format (no untrusted AutoText HTML).
+        qml_text = (PLUGIN_DIR / "Console.qml").read_text(encoding="utf-8")
+        text_blocks = qml_text.split("Text {")[1:]
+        self.assertGreaterEqual(len(text_blocks), 8)
+        for blk in text_blocks:
+            head = "\n".join(blk.splitlines()[:5])
+            self.assertIn("textFormat: Text.PlainText", head, msg=f"Text block missing PlainText:\n{head}")
+
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+
+        js_test = r'''
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[1], "utf8");
+const ctx = vm.createContext({ Date, Math, Number, String, Array, Object, RegExp });
+vm.runInContext(code, ctx);
+
+// 1. Markup-shaped untrusted titles are preserved verbatim as plain text without losing content
+const qState = {
+  version: 1,
+  active_node_id: "pl_1",
+  active_track_id: "t_2",
+  nodes: [
+    {
+      id: "pl_1",
+      kind: "playlist",
+      url: "https://music.youtube.com/playlist?list=PL123",
+      title: "Focus\t<img src=\"https://example.invalid/x\"> Mix",
+      source: "youtube_music",
+      current_index: 1,
+      items: [
+        { id: "t_1", url: "https://www.youtube.com/watch?v=11111111111", title: "Track One", pos: 15, duration: 120, source: "youtube_music" },
+        { id: "t_2", url: "https://www.youtube.com/watch?v=22222222222", title: "Track Two", pos: 45, duration: 180, source: "youtube_music" },
+      ]
+    },
+    {
+      id: "v_2",
+      kind: "video",
+      url: "https://x.com/user/status/999",
+      title: "X Clip",
+      source: "x",
+      pos: 0,
+      duration: 90
+    }
+  ]
+};
+
+const rows = ctx.buildQueueRows(qState, "", null);
+assert.strictEqual(rows.length, 2);
+assert.strictEqual(rows[0].rowKind, "playlist");
+assert.strictEqual(rows[0].glyph, "▶");
+assert.strictEqual(rows[0].label, "Focus <img src=\"https://example.invalid/x\"> Mix");
+assert(rows[0].subtext.includes("2 tracks"));
+assert(rows[0].subtext.includes("2/2"));
+assert.strictEqual(rows[1].glyph, "𝕏");
+
+// Filter fuzzy match
+assert.strictEqual(ctx.buildQueueRows(qState, "x clip", null).length, 1);
+
+// Folder drilldown
+const folderRows = ctx.buildFolderRows(ctx.findNode(qState, "pl_1"), "pl_1", "t_2", "");
+assert.strictEqual(folderRows.length, 2);
+assert.strictEqual(folderRows[1].active, true);
+assert.strictEqual(folderRows[1].glyph, "▶");
+
+// History formatting
+const nowSec = 1700000100;
+const histRows = ctx.buildHistoryRows([
+  { url: "https://www.youtube.com/watch?v=11111111111", title: "Old Clip", pos: 120, duration: 120, finished: true, played_at: nowSec - 600, source: "youtube" }
+], "", nowSec, null);
+assert.strictEqual(histRows.length, 1);
+assert(histRows[0].subtext.includes("Watched"));
+assert(histRows[0].subtext.includes("10m ago"));
+
+// Slash command filtering & parsing
+const cmdMatches = ctx.filterCommands("/his");
+assert(cmdMatches.some(c => c.label === "/history"));
+assert(cmdMatches.some(c => c.label === "/history clear"));
+const parsedClear = ctx.parseSlashCommand("/history clear 1w");
+assert.strictEqual(parsedClear.cmd, "/history clear");
+assert.strictEqual(parsedClear.arg, "1w");
+assert.strictEqual(ctx.buildPlaylistPromptRows(null).length, 2);
+assert.strictEqual(ctx.isSafePromptPath("/tmp/omatube-prompt-12345/selection", "selection"), true);
+assert.strictEqual(ctx.isSafePromptPath("/home/user/.bashrc", "selection"), false);
+assert.strictEqual(ctx.isSafePromptPath("/tmp/omatube-prompt-123/../../etc/passwd", "selection"), false);
+console.log("CONSOLE_MODEL_OK");
+'''
+        res_js = subprocess.run(["node", "-e", js_test, str(PLUGIN_DIR / "ConsoleModel.js")], capture_output=True, text=True, check=True)
+        self.assertEqual(res_js.stdout.strip(), "CONSOLE_MODEL_OK")
+
+    def test_console_cli_state_player_config_and_summon_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            stub_bin = tmp_path / "stub-bin"
+            stub_bin.mkdir(parents=True, exist_ok=True)
+            summon_log = tmp_path / "summon-calls.jsonl"
+
+            # Fake installed plugin manifest so SummonConsole/PickPlaylistChoice activates
+            installed_plugin = tmp_path / ".config" / "omarchy" / "plugins" / "allandehn.omatube"
+            installed_plugin.mkdir(parents=True, exist_ok=True)
+            (installed_plugin / "manifest.json").write_text('{"schemaVersion":1,"id":"allandehn.omatube"}', encoding="utf-8")
+
+            # Fake omarchy-shell handling both console summon and playlist-prompt selectionFile/doneFile
+            shell_stub = stub_bin / "omarchy-shell"
+            shell_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json, pathlib, sys\n"
+                f"log_p = pathlib.Path({str(summon_log)!r})\n"
+                "with log_p.open('a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "if len(sys.argv) >= 5 and sys.argv[1] == 'shell' and sys.argv[2] == 'summon':\n"
+                "    payload = json.loads(sys.argv[4])\n"
+                "    if payload.get('mode') == 'playlist-prompt':\n"
+                "        pathlib.Path(payload['selectionFile']).write_text('playlist\\n', encoding='utf-8')\n"
+                "        pathlib.Path(payload['doneFile']).write_text('', encoding='utf-8')\n"
+                "    print('ok')\n",
+                encoding="utf-8",
+            )
+            shell_stub.chmod(0o755)
+
+            env = os.environ.copy()
+            env["HOME"] = tmp
+            env["XDG_CONFIG_HOME"] = str(tmp_path / ".config")
+            env["XDG_STATE_HOME"] = str(tmp_path / ".local" / "state")
+            env["XDG_DATA_HOME"] = str(tmp_path / ".local" / "share")
+            env["XDG_RUNTIME_DIR"] = tmp
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+            # 1. config set autoplay off -> on -> toggle
+            out_off = subprocess.check_output([str(OMATUBE_BIN), "config", "set", "autoplay", "off"], env=env, text=True)
+            self.assertIn("autoplay = false", out_off)
+            out_tog = subprocess.check_output([str(OMATUBE_BIN), "config", "set", "autoplay", "toggle"], env=env, text=True)
+            self.assertIn("autoplay = true", out_tog)
+
+            # 2. console-state --json aggregates queue, history, player, config
+            state_dir = tmp_path / ".local" / "state" / "mpv"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "omatube-queue.json").write_text(json.dumps({
+                "version": 1,
+                "active_node_id": "v1",
+                "nodes": [{"id": "v1", "kind": "video", "url": "https://www.youtube.com/watch?v=UIcS6PxnDnQ", "title": "Queued 1", "source": "youtube"}],
+            }), encoding="utf-8")
+            (state_dir / "omatube-history.json").write_text(json.dumps([
+                {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "title": "History 1", "pos": 10, "played_at": 1700000000, "source": "youtube"},
+            ]), encoding="utf-8")
+
+            cstate = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=env, text=True))
+            self.assertEqual(len(cstate["queue"]["nodes"]), 1)
+            self.assertEqual(len(cstate["history"]), 1)
+            self.assertTrue(cstate["config"]["autoplay"])
+            self.assertFalse(cstate["player"]["running"])
+
+            # 3. history remove drops entry from JSON without touching watch_later
+            wl_dir = state_dir / "watch_later"
+            wl_dir.mkdir(parents=True, exist_ok=True)
+            wl_file = wl_dir / hashlib.md5(b"https://www.youtube.com/watch?v=dQw4w9WgXcQ").hexdigest().upper()
+            wl_file.write_text("start=10\n", encoding="utf-8")
+            subprocess.run([str(OMATUBE_BIN), "history", "remove", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"], env=env, check=True, stdout=subprocess.DEVNULL)
+            cstate2 = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=env, text=True))
+            self.assertEqual(len(cstate2["history"]), 0)
+            self.assertTrue(wl_file.exists())
+
+            # 4. console summon & --resume-last summon when queue non-empty
+            subprocess.run([str(OMATUBE_BIN), "console"], env=env, check=True)
+            subprocess.run([str(OMATUBE_BIN), "--resume-last"], env=env, check=True)
+            calls = [json.loads(l) for l in summon_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertGreaterEqual(len(calls), 2)
+            self.assertEqual(calls[0][:3], ["shell", "summon", "allandehn.omatube"])
+            self.assertEqual(json.loads(calls[0][3])["view"], "queue")
+            self.assertEqual(json.loads(calls[1][3])["mode"], "console")
+
+            # 5. Live headless mpv with omatube player toggle-pause & audio mono
+            if shutil.which("mpv"):
+                sock_dir = tmp_path / "mpv-youtube"
+                sock_dir.mkdir(parents=True, exist_ok=True)
+                sock_path = sock_dir / "player.sock"
+                proc = subprocess.Popen(
+                    [
+                        "mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal", "--idle=yes",
+                        "--wayland-app-id=dk.allandehn.mpv-youtube",
+                        f"--input-ipc-server={sock_path}",
+                        "av://lavfi:color=c=black:s=16x16:d=30",
+                    ],
+                    env=env,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    for _ in range(30):
+                        if sock_path.exists():
+                            break
+                        time.sleep(0.05)
+                    subprocess.run([str(OMATUBE_BIN), "player", "toggle-pause"], env=env, check=True, stdout=subprocess.DEVNULL)
+                    subprocess.run([str(OMATUBE_BIN), "player", "audio", "mono"], env=env, check=True, stdout=subprocess.DEVNULL)
+                    st = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=env, text=True))
+                    self.assertTrue(st["player"]["running"])
+                    self.assertTrue(st["player"]["pause"])
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+
+            # 6. Ambiguous watch?v=...&list=... uses /tmp regardless of TMPDIR, triggers playlist-prompt summon, and queues whole playlist
+            custom_tmp = tmp_path / "custom-tmp"
+            custom_tmp.mkdir(parents=True, exist_ok=True)
+            env["TMPDIR"] = str(custom_tmp)
+
+            ytdlp_stub = stub_bin / "yt-dlp"
+            ytdlp_stub.write_text(
+                "#!/usr/bin/python3\n"
+                "import json\n"
+                "print(json.dumps({'title': 'Prompt Playlist', 'entries': ["
+                "{'id': 'vid11111111', 'title': 'First', 'duration': 60.0},"
+                "{'id': 'vid22222222', 'title': 'Second', 'duration': 90.0}"
+                "]}))\n",
+                encoding="utf-8",
+            )
+            ytdlp_stub.chmod(0o755)
+            subprocess.run(
+                [str(OMATUBE_BIN), "--queue", "https://www.youtube.com/watch?v=vid22222222&list=PLprompt"],
+                env=env, check=True, stdout=subprocess.DEVNULL,
+            )
+            prompt_calls = [
+                json.loads(c[3]) for c in
+                [json.loads(l) for l in summon_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                if len(c) >= 4 and json.loads(c[3]).get("mode") == "playlist-prompt"
+            ]
+            self.assertEqual(len(prompt_calls), 1)
+            self.assertTrue(prompt_calls[0]["selectionFile"].startswith("/tmp/omatube-prompt-"))
+            self.assertTrue(prompt_calls[0]["doneFile"].startswith("/tmp/omatube-prompt-"))
+
+            # `--` stops option parsing so dash-prefixed arguments are treated positionally
+            res_dash = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "--queue", "--", "-not-a-flag"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("IGNORED: Clipboard does not contain a URL", res_dash.stdout)
+            q_prompt = None
+            for _ in range(40):
+                q_prompt = json.loads(subprocess.check_output([str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True))
+                pl_nodes = [n for n in q_prompt["nodes"] if n["kind"] == "playlist"]
+                if pl_nodes and not pl_nodes[0].get("expanding", False) and len(pl_nodes[0]["items"]) == 2:
+                    break
+                time.sleep(0.05)
+            pl_nodes = [n for n in q_prompt["nodes"] if n["kind"] == "playlist"]
+            self.assertEqual(len(pl_nodes), 1)
+            self.assertEqual(len(pl_nodes[0]["items"]), 2)
+            self.assertEqual(pl_nodes[0]["current_index"], 1)
 
 
 

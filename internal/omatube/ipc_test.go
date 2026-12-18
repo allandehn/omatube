@@ -140,3 +140,54 @@ func TestSendIPCAndFindActiveSocket(t *testing.T) {
 		t.Fatalf("unexpected IPC commands: %+v", received)
 	}
 }
+
+func TestTogglePauseAndSetAudioChannelsMpv(t *testing.T) {
+	tmp := t.TempDir()
+	sock := filepath.Join(tmp, "player.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var cmds [][]any
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 2; i++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			sc := bufio.NewScanner(conn)
+			if sc.Scan() {
+				var req map[string]any
+				_ = json.Unmarshal(sc.Bytes(), &req)
+				if c, ok := req["command"].([]any); ok {
+					cmds = append(cmds, c)
+				}
+				b, _ := json.Marshal(map[string]any{"data": nil, "error": "success", "request_id": req["request_id"]})
+				_, _ = conn.Write(append(b, '\n'))
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	if err := TogglePauseMpv(sock); err != nil {
+		t.Fatalf("TogglePauseMpv failed: %v", err)
+	}
+	if err := SetAudioChannelsMpv(sock, "mono"); err != nil {
+		t.Fatalf("SetAudioChannelsMpv failed: %v", err)
+	}
+	if err := SetAudioChannelsMpv(sock, "invalid"); err == nil {
+		t.Fatal("expected error for invalid audio mode")
+	}
+	<-done
+
+	if len(cmds) != 2 || cmds[0][0] != "cycle" || cmds[0][1] != "pause" {
+		t.Fatalf("unexpected pause IPC command: %+v", cmds)
+	}
+	if cmds[1][0] != "set_property" || cmds[1][1] != "audio-channels" || cmds[1][2] != "mono" {
+		t.Fatalf("unexpected audio IPC command: %+v", cmds)
+	}
+}
