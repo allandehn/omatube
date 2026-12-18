@@ -2375,11 +2375,23 @@ class TestOmatube(unittest.TestCase):
 
         # Ensure every QML Text item explicitly enforces PlainText format (no untrusted AutoText HTML).
         qml_text = (PLUGIN_DIR / "Console.qml").read_text(encoding="utf-8")
+        en_json = json.loads((PLUGIN_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
         text_blocks = qml_text.split("Text {")[1:]
         self.assertGreaterEqual(len(text_blocks), 8)
         for blk in text_blocks:
             head = "\n".join(blk.splitlines()[:5])
             self.assertIn("textFormat: Text.PlainText", head, msg=f"Text block missing PlainText:\n{head}")
+
+        # Regression checks for console UI review fixes
+        self.assertIn("console.emptyCommand", en_json)
+        self.assertIn('strings.t("console.emptyCommand")', qml_text)
+        self.assertIn("activeFocusOnPress: root.inInputMode", qml_text)
+        self.assertIn("z: root.inInputMode ? 2 : -1", qml_text)
+        self.assertIn("event.isAutoRepeat", qml_text)
+        self.assertIn("confirmOpenedAt", qml_text)
+        help_block_start = qml_text.index('if (root.viewMode === "help") {')
+        help_block = qml_text[help_block_start:qml_text.index("]]", help_block_start) + 2]
+        self.assertNotIn("run command", help_block)
 
         if not shutil.which("node"):
             self.skipTest("node not installed")
@@ -2486,6 +2498,7 @@ const cmdMatches = ctx.filterCommands("/his");
 assert(cmdMatches.some(c => c.label === "/history"));
 assert(cmdMatches.some(c => c.label === "/history clear"));
 assert(cmdMatches.every(c => c.glyph === ""));
+assert.strictEqual(ctx.filterCommands("/zzz").length, 0);
 assert.strictEqual(ctx.commandGhostSuffix("/his", "/history"), "tory");
 assert.strictEqual(ctx.commandGhostSuffix("/help", "/help"), "");
 const parsedClear = ctx.parseSlashCommand("/history clear 1w");

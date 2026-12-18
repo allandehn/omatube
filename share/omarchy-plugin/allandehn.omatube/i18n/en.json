@@ -14,6 +14,7 @@
   "console.emptyFolder": "Playlist folder has no matching tracks.",
   "console.emptyHistory": "No watched history matches your filter.",
   "console.emptySearch": "No matches for “%1”",
+  "console.emptyCommand": "No matching command for “%1”",
   "console.loading": "Loading console state…",
   "console.confirmFolderTitle": "Remove playlist folder?",
   "console.confirmDeleteFolder": "Remove \"%1\" (%2) from queue?",

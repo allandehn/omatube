@@ -34,6 +34,7 @@ Item {
   property bool promptResolved: false
 
   property bool confirmOpen: false
+  property double confirmOpenedAt: 0
   property int confirmSelectedIndex: 1 // Default focus on destructive button (Remove / Clear)
   property string confirmTitle: ""
   property string confirmMessage: ""
@@ -213,7 +214,7 @@ Item {
     if (root.viewMode === "help") {
       return [[
         { k: "↑↓", d: "scroll" },
-        { k: "Enter", d: "run command" },
+        { k: "/", d: "command" },
         { k: "Esc", d: "back to Queue" }
       ]]
     }
@@ -547,6 +548,7 @@ Item {
     root.confirmNodeId = nodeId || ""
     root.confirmAge = age || ""
     root.confirmSelectedIndex = 1 // Default focus on destructive Remove/Clear button
+    root.confirmOpenedAt = Date.now()
     root.confirmOpen = true
   }
 
@@ -843,6 +845,10 @@ Item {
               root.confirmSelectedIndex = root.confirmSelectedIndex === 0 ? 1 : 0
               event.accepted = true
             } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+              if (event.isAutoRepeat || (Date.now() - root.confirmOpenedAt) < 300) {
+                event.accepted = true
+                return
+              }
               if (root.confirmSelectedIndex === 0) {
                 root.confirmOpen = false
                 Qt.callLater(function() { filterInput.forceActiveFocus() })
@@ -931,6 +937,10 @@ Item {
             root.selectAbsolute(true)
             event.accepted = true
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (event.isAutoRepeat) {
+              event.accepted = true
+              return
+            }
             var shiftHeld = (event.modifiers & Qt.ShiftModifier) !== 0
             root.activateIndex(root.selectedIndex, shiftHeld)
             event.accepted = true
@@ -955,6 +965,7 @@ Item {
           // 1. Player header (Queue, unfiltered)
           Item {
             anchors.fill: parent
+            z: root.inInputMode ? 0 : 1
             visible: root.mode === "console" && root.viewMode === "queue" && !root.inInputMode
 
             BorderSurface {
@@ -1093,6 +1104,7 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
+            z: root.inInputMode ? 0 : 1
             spacing: Style.space(16)
             visible: root.mode === "playlist-prompt" || (!root.inInputMode && root.viewMode !== "queue")
 
@@ -1181,6 +1193,7 @@ Item {
             border.width: 1
             border.color: Util.alpha(root.border, root.inCommandMode ? 0.65 : 0.45)
             opacity: root.inInputMode ? 1 : 0
+            z: root.inInputMode ? 2 : -1
 
             // Visual text + crisp caret + ghost completion suffix
             Row {
@@ -1226,6 +1239,8 @@ Item {
               anchors.rightMargin: Style.space(12)
               anchors.verticalCenter: parent.verticalCenter
               keyHandler: keyCatcher
+              activeFocusOnPress: root.inInputMode
+              selectByMouse: false
               readOnly: root.confirmOpen || root.mode !== "console"
               color: filterInput.preeditText ? root.foreground : "transparent"
               font.family: root.fontFamily
@@ -1564,6 +1579,7 @@ Item {
             wrapMode: Text.WordWrap
             visible: !(root.mode === "console" && root.viewMode === "help" && !root.inInputMode) && displayModel.count === 0
             text: {
+              if (root.inCommandMode) return strings.t("console.emptyCommand").arg(root.filterText)
               if (root.stateLoading && !root.stateReady) return strings.t("console.loading")
               if (root.inInputMode && !root.inCommandMode) return strings.t("console.emptySearch").arg(root.filterText)
               if (root.viewMode === "history") return strings.t("console.emptyHistory")
