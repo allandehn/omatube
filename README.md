@@ -60,7 +60,7 @@ go build -o bin/omatube ./cmd/omatube
 
 ## Uninstalling
 
-Revert `omatube`'s user-config changes (keeps `~/.config/omatube/config.toml` and local state such as `~/.local/state/mpv/omatube-history.json`, `~/.local/state/mpv/omatube-queue.json`, and `watch_later/`):
+Revert `omatube`'s user-config changes, symlinks (including the Quickshell plugin link `~/.config/omarchy/plugins/allandehn.omatube`), and managed `mpv` / `yt-dlp` / Hyprland blocks — while keeping `~/.config/omatube/config.toml` and local state (`~/.local/state/mpv/omatube-history.json`, `~/.local/state/mpv/omatube-queue.json`, and `watch_later/`):
 
 ```bash
 omatube remove

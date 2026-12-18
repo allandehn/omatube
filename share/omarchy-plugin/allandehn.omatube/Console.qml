@@ -127,6 +127,9 @@ Item {
       root.close()
       return
     }
+    if (root.mode === "playlist-prompt" && !root.promptResolved) {
+      root.finishPrompt("")
+    }
 
     root.confirmOpen = false
     root.statusNotice = ""
@@ -376,7 +379,7 @@ Item {
         return
       case "/next":
         root.setFilter("")
-        if (parsed.arg) root.runAction(["omatube", "--play-next", parsed.arg], false, "")
+        if (parsed.arg) root.runAction(["omatube", "--play-next", "--", parsed.arg], false, "")
         else root.runAction(["omatube", "queue", "next"], false, "")
         return
       case "/prev":
@@ -385,7 +388,7 @@ Item {
         return
       case "/add":
         root.setFilter("")
-        if (parsed.arg) root.runAction(["omatube", "--queue", parsed.arg], false, "")
+        if (parsed.arg) root.runAction(["omatube", "--queue", "--", parsed.arg], false, "")
         else root.runAction(["omatube", "--queue"], false, "")
         return
       case "/clear":

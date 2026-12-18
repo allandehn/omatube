@@ -320,6 +320,21 @@ class TestOmatube(unittest.TestCase):
             self.assertEqual(bindings_conf.read_text(encoding="utf-8"), "-- existing bindings\n")
             self.assertEqual((home / ".config/yt-dlp/config").read_text(encoding="utf-8"), "")
 
+        # Real directory already at ~/.config/omarchy/plugins/allandehn.omatube must be preserved (no .bak file, setup succeeds)
+        with tempfile.TemporaryDirectory() as real_tmp:
+            real_home = pathlib.Path(real_tmp)
+            real_plugin_dir = real_home / ".config/omarchy/plugins/allandehn.omatube"
+            real_plugin_dir.mkdir(parents=True, exist_ok=True)
+            (real_plugin_dir / "custom.qml").write_text("// user files\n", encoding="utf-8")
+            real_env = os.environ.copy()
+            real_env["HOME"] = real_tmp
+            subprocess.run([str(OMATUBE_BIN), "setup", "--no-reload"], env=real_env, check=True, capture_output=True)
+            self.assertTrue(real_plugin_dir.is_dir() and not real_plugin_dir.is_symlink())
+            self.assertEqual((real_plugin_dir / "custom.qml").read_text(encoding="utf-8"), "// user files\n")
+            self.assertEqual(list(real_plugin_dir.parent.glob("*.bak.*")), [])
+            subprocess.run([str(OMATUBE_BIN), "remove", "--no-reload"], env=real_env, check=True, capture_output=True)
+            self.assertTrue(real_plugin_dir.is_dir() and (real_plugin_dir / "custom.qml").is_file())
+
         # Write error during setup (~/.config/mpv is a regular file) must fail non-zero and not claim success
         with tempfile.TemporaryDirectory() as err_tmp:
             err_home = pathlib.Path(err_tmp)
@@ -2443,7 +2458,7 @@ assert.strictEqual(parsedClear.cmd, "/history clear");
 assert.strictEqual(parsedClear.arg, "1w");
 assert.strictEqual(ctx.buildPlaylistPromptRows(null).length, 2);
 assert.strictEqual(ctx.isSafePromptPath("/tmp/omatube-prompt-12345/selection", "selection"), true);
-assert.strictEqual(ctx.isSafePromptPath("/home/allan/.bashrc", "selection"), false);
+assert.strictEqual(ctx.isSafePromptPath("/home/user/.bashrc", "selection"), false);
 assert.strictEqual(ctx.isSafePromptPath("/tmp/omatube-prompt-123/../../etc/passwd", "selection"), false);
 console.log("CONSOLE_MODEL_OK");
 '''
@@ -2560,7 +2575,11 @@ console.log("CONSOLE_MODEL_OK");
                     proc.terminate()
                     proc.wait(timeout=5)
 
-            # 6. Ambiguous watch?v=...&list=... triggers playlist-prompt summon and queues whole playlist
+            # 6. Ambiguous watch?v=...&list=... uses /tmp regardless of TMPDIR, triggers playlist-prompt summon, and queues whole playlist
+            custom_tmp = tmp_path / "custom-tmp"
+            custom_tmp.mkdir(parents=True, exist_ok=True)
+            env["TMPDIR"] = str(custom_tmp)
+
             ytdlp_stub = stub_bin / "yt-dlp"
             ytdlp_stub.write_text(
                 "#!/usr/bin/python3\n"
@@ -2576,6 +2595,21 @@ console.log("CONSOLE_MODEL_OK");
                 [str(OMATUBE_BIN), "--queue", "https://www.youtube.com/watch?v=vid22222222&list=PLprompt"],
                 env=env, check=True, stdout=subprocess.DEVNULL,
             )
+            prompt_calls = [
+                json.loads(c[3]) for c in
+                [json.loads(l) for l in summon_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+                if len(c) >= 4 and json.loads(c[3]).get("mode") == "playlist-prompt"
+            ]
+            self.assertEqual(len(prompt_calls), 1)
+            self.assertTrue(prompt_calls[0]["selectionFile"].startswith("/tmp/omatube-prompt-"))
+            self.assertTrue(prompt_calls[0]["doneFile"].startswith("/tmp/omatube-prompt-"))
+
+            # `--` stops option parsing so dash-prefixed arguments are treated positionally
+            res_dash = subprocess.run(
+                [str(OMATUBE_BIN), "--dry-run", "--queue", "--", "-not-a-flag"],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertIn("IGNORED: Clipboard does not contain a URL", res_dash.stdout)
             q_prompt = None
             for _ in range(40):
                 q_prompt = json.loads(subprocess.check_output([str(OMATUBE_BIN), "queue", "list", "--json"], env=env, text=True))

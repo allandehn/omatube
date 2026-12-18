@@ -825,9 +825,13 @@ func Main(args []string) int {
 	var cliPlayerClient *string
 	var positional []string
 
+flagLoop:
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--":
+			positional = append(positional, args[i+1:]...)
+			break flagLoop
 		case arg == "--dry-run":
 			dryRun = true
 		case arg == "--resume-last":

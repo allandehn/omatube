@@ -196,4 +196,38 @@ func TestPluginSymlinkAndRemoval(t *testing.T) {
 	if _, err := os.Lstat(PluginDir()); !os.IsNotExist(err) {
 		t.Fatalf("expected plugin symlink removed, got err=%v", err)
 	}
+
+	// Broken symlink pointing to a missing allandehn.omatube target must also be removed.
+	missingTarget := filepath.Join(tmp, "gone", PluginID)
+	if err := os.Symlink(missingTarget, PluginDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRemove(); err != nil {
+		t.Fatalf("runRemove on broken symlink failed: %v", err)
+	}
+	if _, err := os.Lstat(PluginDir()); !os.IsNotExist(err) {
+		t.Fatalf("expected broken plugin symlink removed, got err=%v", err)
+	}
+
+	// Real directory at PluginDir() must fail syncSymlink without leaving .bak.* files and survive runRemove untouched.
+	keepFile := filepath.Join(PluginDir(), "user-file.txt")
+	if err := os.MkdirAll(PluginDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepFile, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncSymlink(src, PluginDir(), true); err == nil {
+		t.Fatalf("expected syncSymlink to fail when dst is a real directory")
+	}
+	baks, _ := filepath.Glob(filepath.Join(filepath.Dir(PluginDir()), "*.bak.*"))
+	if len(baks) != 0 {
+		t.Fatalf("syncSymlink created unexpected backup files for directory: %v", baks)
+	}
+	if err := runRemove(); err != nil {
+		t.Fatalf("runRemove with real plugin directory failed: %v", err)
+	}
+	if data, err := os.ReadFile(keepFile); err != nil || string(data) != "keep\n" {
+		t.Fatalf("real plugin directory contents altered: data=%q err=%v", data, err)
+	}
 }

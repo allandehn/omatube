@@ -260,7 +260,7 @@ func PickHistoryEntry(entries []HistoryEntry, now *float64, allowRemove bool) Pi
 
 // PickPlaylistChoice asks the user whether a mixed video+playlist URL should load the playlist or only the single video.
 func PickPlaylistChoice(parsed ParsedMediaURL) string {
-	if tmpDir, err := os.MkdirTemp("", "omatube-prompt-*"); err == nil {
+	if tmpDir, err := os.MkdirTemp("/tmp", "omatube-prompt-*"); err == nil {
 		defer os.RemoveAll(tmpDir)
 		selPath := filepath.Join(tmpDir, "selection")
 		donePath := filepath.Join(tmpDir, "done")

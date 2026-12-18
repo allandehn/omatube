@@ -312,6 +312,8 @@ func syncSymlink(src string, dst string, backupExisting bool) error {
 			if err := os.Remove(dst); err != nil {
 				return err
 			}
+		} else if info.IsDir() {
+			return fmt.Errorf("%s already exists as a directory", dst)
 		} else {
 			if backupExisting {
 				if err := BackupFile(dst); err != nil {
@@ -379,7 +381,10 @@ func runSetup() error {
 
 	srcPlugin := ShareFile(filepath.Join("omarchy-plugin", PluginID))
 	if info, err := os.Stat(srcPlugin); err == nil && info.IsDir() {
-		if err := syncSymlink(srcPlugin, PluginDir(), true); err != nil {
+		dstPlugin := PluginDir()
+		if dstInfo, lerr := os.Lstat(dstPlugin); lerr == nil && dstInfo.Mode()&os.ModeSymlink == 0 && dstInfo.IsDir() {
+			fmt.Fprintf(os.Stderr, "omatube: warning: %s already exists as a directory; leaving it untouched\n", dstPlugin)
+		} else if err := syncSymlink(srcPlugin, dstPlugin, true); err != nil {
 			return err
 		}
 	}
@@ -488,7 +493,13 @@ func runRemove() error {
 
 	dstPlugin := PluginDir()
 	if info, err := os.Lstat(dstPlugin); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		if resolved, err := filepath.EvalSymlinks(dstPlugin); err == nil && filepath.Base(resolved) == PluginID {
+		shouldRemove := false
+		if resolved, rerr := filepath.EvalSymlinks(dstPlugin); rerr == nil {
+			shouldRemove = filepath.Base(resolved) == PluginID
+		} else if target, rerr := os.Readlink(dstPlugin); rerr == nil {
+			shouldRemove = filepath.Base(filepath.Clean(target)) == PluginID
+		}
+		if shouldRemove {
 			if err := os.Remove(dstPlugin); err != nil {
 				return err
 			}

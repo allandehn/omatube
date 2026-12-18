@@ -82,6 +82,8 @@ The active queue (`~/.local/state/mpv/omatube-queue.json`) is strictly two level
 
 - **Keybinding migration:** Move away from the `Y` keybinding (`SUPER + SHIFT + Y` / `SUPER + CTRL + SHIFT + Y`) to provider-neutral bindings covering console toggle, play-now, and queue-silently once the Quickshell console UX is ready.
 - **Install-time binding conflict detection:** Have `omatube setup` inspect existing Hyprland and Omarchy default bindings before writing `~/.config/hypr/bindings.lua`, warn on collisions, and prompt interactively (with a non-interactive flag for automated runs/tests).
+- **Windowless audio-only mode & live `/audio` ↔ `/video` toggle:** Add an `--audio-only` launch/config option (with optional auto-enable for `music.youtube.com`) plus `/audio` and `/video` Console commands using `mpv --force-window=no` and `vid=no|auto`, skipping video decode for music/podcasts and eliminating the Wayland player window on demand.
+- **Hyprland Scratchpad blink investigation:** Investigate the intermittent single-frame border flash reported when an `mpv` window sits hidden on `special:scratchpad` under Hyprland (`0.57.2`, `debug:damage_tracking`, `special` workspace blur, `vo=gpu-next` vs `vo=gpu`).
 
 ## Implementation Milestones
 
