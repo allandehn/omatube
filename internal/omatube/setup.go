@@ -162,17 +162,25 @@ func maybeSyncShellPlugin(enable bool, noReload bool) {
 	if _, err := exec.LookPath("omarchy-shell"); err != nil {
 		return
 	}
-	runShell := func(args ...string) {
+	runShell := func(args ...string) (string, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = exec.CommandContext(ctx, "omarchy-shell", args...).Run()
+		out, err := exec.CommandContext(ctx, "omarchy-shell", args...).Output()
+		return strings.TrimSpace(string(out)), err
 	}
 	if enable {
-		runShell("shell", "rescanPlugins")
-		runShell("shell", "enablePlugin", PluginID, "{}")
+		_, _ = runShell("shell", "rescanPlugins")
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			out, err := runShell("shell", "enablePlugin", PluginID, "{}")
+			if err != nil || out != "unknown" || !time.Now().Before(deadline) {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	} else {
-		runShell("shell", "disablePlugin", PluginID)
-		runShell("shell", "rescanPlugins")
+		_, _ = runShell("shell", "disablePlugin", PluginID)
+		_, _ = runShell("shell", "rescanPlugins")
 	}
 }
 

@@ -15,15 +15,18 @@ Item {
   property string viewMode: "queue"    // "queue" | "folder" | "history" | "help"
   property string openNodeId: ""
   property string filterText: ""
-  property int selectedIndex: 0
+  property int selectedIndex: -1
   property bool cursorActive: true
+  property bool initialSelectionPending: false
 
   property var queueData: ({ version: 1, active_node_id: "", active_track_id: "", nodes: [] })
   property var historyData: []
   property var playerData: ({ running: false })
   property var configData: ({ autoplay: true, single_instance: true, audio: "default" })
+  property var currentRows: []
   property bool stateLoading: false
   property bool stateReady: false
+  property double liveElapsedOffset: 0
 
   property string promptUrl: ""
   property string promptSelectionFile: ""
@@ -31,7 +34,11 @@ Item {
   property bool promptResolved: false
 
   property bool confirmOpen: false
+  property double confirmOpenedAt: 0
+  property int confirmSelectedIndex: 1 // Default focus on destructive button (Remove / Clear)
+  property string confirmTitle: ""
   property string confirmMessage: ""
+  property string confirmNote: ""
   property string confirmButtonText: ""
   property string confirmKind: ""      // "delete-folder" | "clear-queue" | "clear-history"
   property string confirmNodeId: ""
@@ -43,60 +50,213 @@ Item {
 
   property color background: Commons.Color.menu.background
   property color foreground: Commons.Color.menu.text
+  property color mutedColor: Commons.Color.muted
+  property color accentColor: Commons.Color.accent
+  property color urgentColor: Commons.Color.urgent
   property color border: Commons.Color.menu.border
   property var borderSpec: Border.surfaceSpec("menu", "border", border, Math.max(1, Style.space(2)))
   property color scrim: Commons.Color.menu.scrim
   property color selectedBackground: Commons.Color.menu.selectedBackground
   property color selectedText: Commons.Color.menu.selectedText
+  property color lighterFill: Util.alpha(foreground, 0.06)
   readonly property int cornerRadius: Style.cornerRadius
   property string fontFamily: Style.font.menuFamily
-  property int contentMargin: Style.spacing.panelPadding
-  property int headerHeight: Math.max(Style.space(32), Style.font.title + Style.spacing.sm)
-  property int searchHeight: Math.max(Style.space(38), Style.font.heading + Style.spacing.controlPaddingY * 2)
-  property int footerHeight: Math.max(Style.space(24), Style.font.caption + Style.spacing.sm)
-  property int contentSpacing: Style.spacing.sm
+
+  property int contentMargin: Style.space(18)
+  property int topAreaHeight: Style.space(86)
+  property int footerHeight: Style.space(42)
+  property int contentSpacing: Style.space(10)
+  property int rowHeight: Math.max(Style.space(58), Style.font.body + Style.font.caption + Style.space(26))
   property int cardWidth: root.mode === "playlist-prompt"
     ? Math.min(Style.space(620), panel.width - Style.gapsOut * 2)
-    : Math.min(Style.space(820), panel.width - Style.gapsOut * 2)
-  property int rowHeight: Math.max(Style.space(52), Style.font.body + Style.font.caption + Style.spacing.rowPaddingX * 2)
+    : Math.min(Style.space(940), panel.width - Style.gapsOut * 2)
   property int cardHeight: root.mode === "playlist-prompt"
     ? Math.min(
-        contentMargin * 2 + Style.space(8) + headerHeight + contentSpacing * 2 + rowHeight * 2 + Style.space(8) + footerHeight,
+        contentMargin * 2 + Style.space(8) + topAreaHeight + contentSpacing * 2 + rowHeight * 2 + Style.space(12) + footerHeight,
         panel.height - Style.gapsOut * 2
       )
-    : Math.min(Style.space(620), panel.height - Style.gapsOut * 2)
+    : Math.min(Style.space(680), panel.height - Style.gapsOut * 2)
 
   readonly property var activeFolderNode: ConsoleModel.findNode(root.queueData, root.openNodeId)
   readonly property bool inCommandMode: root.mode === "console" && ConsoleModel.isCommandInput(root.filterText)
+  readonly property bool inSearchMode: root.mode === "console" && root.filterText.length > 0 && !root.inCommandMode
+  readonly property bool inInputMode: root.inCommandMode || root.inSearchMode
 
-  readonly property string breadcrumbText: {
-    if (root.mode === "playlist-prompt") return strings.t("console.promptTitle")
-    if (root.viewMode === "history") return strings.t("console.queue") + " / " + strings.t("console.history")
-    if (root.viewMode === "help") return strings.t("console.queue") + " / " + strings.t("console.help")
-    if (root.viewMode === "folder") {
-      var fname = root.activeFolderNode
-        ? ConsoleModel.cleanText(root.activeFolderNode.title, strings.t("console.queue"))
-        : strings.t("console.queue")
-      return strings.t("console.queue") + " / " + fname
+  readonly property string playingURL: {
+    var activeNode = ConsoleModel.findNode(root.queueData, root.queueData ? root.queueData.active_node_id : "")
+    if (activeNode) {
+      if (activeNode.kind === "playlist" && Array.isArray(activeNode.items)) {
+        var tid = String(root.queueData.active_track_id || "")
+        for (var i = 0; i < activeNode.items.length; i++) {
+          if (activeNode.items[i] && String(activeNode.items[i].id || "") === tid) {
+            return String(activeNode.items[i].url || "")
+          }
+        }
+      } else {
+        return String(activeNode.url || "")
+      }
     }
-    return strings.t("console.queue")
+    if (root.playerData && root.playerData.running && root.playerData.path) {
+      return String(root.playerData.path)
+    }
+    return ""
   }
 
-  readonly property string playerBadgeText: {
-    if (!root.playerData || !root.playerData.running) return ""
-    var t = ConsoleModel.cleanText(root.playerData["media-title"] || root.playerData.path || "", "")
-    if (!t) return ""
-    var glyph = root.playerData.pause ? "⏸ " : "▶ "
-    return glyph + t
+  readonly property var playingNode: {
+    var n = ConsoleModel.findNode(root.queueData, root.queueData ? root.queueData.active_node_id : "")
+    return n || null
   }
 
-  readonly property string footerText: {
-    if (root.statusNotice) return root.statusNotice
-    if (root.mode === "playlist-prompt") return strings.t("console.footerPrompt")
-    if (root.viewMode === "history") return strings.t("console.footerHistory")
-    if (root.viewMode === "help") return strings.t("console.footerHelp")
-    if (root.viewMode === "folder") return strings.t("console.footerFolder")
-    return strings.t("console.footerQueue")
+  readonly property var playingTrack: {
+    var n = root.playingNode
+    if (!n || n.kind !== "playlist" || !Array.isArray(n.items) || n.items.length === 0) return null
+    var tid = String(root.queueData.active_track_id || "")
+    for (var i = 0; i < n.items.length; i++) {
+      if (n.items[i] && String(n.items[i].id || "") === tid) return n.items[i]
+    }
+    var idx = Math.max(0, Math.min(n.items.length - 1, Number(n.current_index) || 0))
+    return n.items[idx]
+  }
+
+  readonly property string playerTitle: {
+    if (root.playerData && root.playerData.running) {
+      var mt = ConsoleModel.cleanText(root.playerData["media-title"] || "", "")
+      if (mt) return mt
+    }
+    if (root.playingTrack) return ConsoleModel.cleanText(root.playingTrack.title, "")
+    if (root.playingNode) return ConsoleModel.cleanText(root.playingNode.title, "")
+    return strings.t("console.nothingPlaying")
+  }
+
+  readonly property string playerSource: {
+    if (root.playingTrack && root.playingTrack.source) return String(root.playingTrack.source)
+    if (root.playingNode && root.playingNode.source) return String(root.playingNode.source)
+    return "youtube"
+  }
+
+  readonly property double playerDuration: {
+    if (root.playerData && root.playerData.running && Number(root.playerData.duration) > 0) {
+      return Number(root.playerData.duration)
+    }
+    if (root.playingTrack && Number(root.playingTrack.duration) > 0) return Number(root.playingTrack.duration)
+    if (root.playingNode && Number(root.playingNode.duration) > 0) return Number(root.playingNode.duration)
+    return 0
+  }
+
+  readonly property double playerElapsed: {
+    var base = 0
+    if (root.playerData && root.playerData.running && root.playerData["time-pos"] !== undefined) {
+      base = Math.max(0, Number(root.playerData["time-pos"]) || 0)
+    } else if (root.playingTrack && Number(root.playingTrack.pos) > 0) {
+      base = Number(root.playingTrack.pos)
+    } else if (root.playingNode && Number(root.playingNode.pos) > 0) {
+      base = Number(root.playingNode.pos)
+    }
+    var eff = base + root.liveElapsedOffset
+    if (root.playerDuration > 0 && eff > root.playerDuration) return root.playerDuration
+    return Math.max(0, eff)
+  }
+
+  readonly property double playerProgressRatio: root.playerDuration > 0 ? Math.max(0, Math.min(1, root.playerElapsed / root.playerDuration)) : 0
+  readonly property bool playerIsPaused: root.playerData && root.playerData.running ? !!root.playerData.pause : true
+  readonly property string autoplayPillText: ConsoleModel.resolveAutoplayPill(root.configData)
+  readonly property string audioPillText: ConsoleModel.resolveAudioPill(root.playerData, root.configData)
+
+  readonly property string playerMetaLine: {
+    if (!root.playingNode && !(root.playerData && root.playerData.running)) return ""
+    return ConsoleModel.formatPlayerMeta(root.playerSource, root.playerElapsed, root.playerDuration)
+  }
+
+  readonly property string ghostSuffix: {
+    if (!root.inCommandMode) return ""
+    var comp = ""
+    if (root.selectedIndex >= 0 && root.selectedIndex < displayModel.count) {
+      comp = String(displayModel.get(root.selectedIndex).completion || "")
+    } else if (displayModel.count > 0) {
+      comp = String(displayModel.get(0).completion || "")
+    }
+    return ConsoleModel.commandGhostSuffix(root.filterText, comp)
+  }
+
+  readonly property int historyVisibleCount: {
+    var n = 0
+    for (var i = 0; i < root.currentRows.length; i++) {
+      if (root.currentRows[i] && root.currentRows[i].rowKind === "history") n++
+    }
+    return n
+  }
+
+  readonly property var footerLines: {
+    if (root.mode === "playlist-prompt") {
+      return [[
+        { k: "1 / Enter", d: "whole playlist" },
+        { k: "2", d: "just this video" },
+        { k: "Esc", d: "cancel" }
+      ]]
+    }
+    if (root.inCommandMode) {
+      return [[
+        { k: "Enter", d: "run command" },
+        { k: "Tab", d: "complete" },
+        { k: "↑↓", d: "select" },
+        { k: "?", d: "types ?" },
+        { k: "Esc", d: "cancel" }
+      ]]
+    }
+    if (root.inSearchMode) {
+      return [[
+        { k: "Enter", d: "play/open" },
+        { k: "↑↓", d: "select" },
+        { k: "?", d: "types ?" },
+        { k: "Esc", d: "clear filter" }
+      ]]
+    }
+    if (root.viewMode === "help") {
+      return [[
+        { k: "↑↓", d: "scroll" },
+        { k: "/", d: "command" },
+        { k: "Esc", d: "back to Queue" }
+      ]]
+    }
+    if (root.viewMode === "history") {
+      return [
+        [
+          { k: "Enter", d: "play again" },
+          { k: "Del", d: "remove" },
+          { k: "/", d: "filter" },
+          { k: "?", d: "help" },
+          { k: "Esc", d: "back to Queue" }
+        ],
+        [
+          { k: "/queue", d: "queue" }
+        ]
+      ]
+    }
+    if (root.viewMode === "folder") {
+      return [
+        [
+          { k: "Space", d: "play/pause" },
+          { k: "Enter", d: "play track" },
+          { k: "Del", d: "remove" },
+          { k: "←", d: "queue" },
+          { k: "?", d: "help" },
+          { k: "Esc", d: "back to Queue" }
+        ]
+      ]
+    }
+    return [
+      [
+        { k: "Space", d: "play/pause" },
+        { k: "Enter", d: "resume selected" },
+        { k: "Del", d: "remove" },
+        { k: "/", d: "filter or command" },
+        { k: "?", d: "help" },
+        { k: "Esc", d: "close" }
+      ],
+      [
+        { k: "/history", d: "history" }
+      ]
+    ]
   }
 
   ListModel { id: displayModel }
@@ -106,6 +266,14 @@ Item {
     interval: 3000
     repeat: false
     onTriggered: root.statusNotice = ""
+  }
+
+  Timer {
+    id: progressTickTimer
+    interval: 1000
+    repeat: true
+    running: root.opened && root.mode === "console" && root.viewMode === "queue" && !root.inInputMode && root.playerData && root.playerData.running && !root.playerData.pause
+    onTriggered: root.liveElapsedOffset += 1
   }
 
   function showStatus(msg) {
@@ -138,6 +306,7 @@ Item {
     if (filterInput.text !== "") filterInput.text = ""
     root.cursorActive = true
     root.selectedIndex = 0
+    root.liveElapsedOffset = 0
 
     if (nextMode === "playlist-prompt") {
       var sel = String(payload.selectionFile || "")
@@ -152,6 +321,7 @@ Item {
         root.promptDoneFile = ""
       }
       root.promptResolved = false
+      root.initialSelectionPending = false
       root.opened = true
       root.rebuildDisplay()
       Qt.callLater(function() { keyCatcher.forceActiveFocus() })
@@ -160,6 +330,7 @@ Item {
 
     root.openNodeId = ""
     root.viewMode = payload.view === "history" ? "history" : "queue"
+    root.initialSelectionPending = (root.viewMode === "queue")
     root.opened = true
     root.rebuildDisplay()
     root.refreshState()
@@ -176,6 +347,7 @@ Item {
     root.filterText = ""
     if (filterInput.text !== "") filterInput.text = ""
     root.openNodeId = ""
+    root.initialSelectionPending = false
   }
 
   function toggle() {
@@ -188,8 +360,17 @@ Item {
     if (root.filterText === str) return
     root.filterText = str
     if (filterInput.text !== str) filterInput.text = str
-    root.selectedIndex = 0
+    root.selectedIndex = -1
     root.cursorActive = true
+    root.rebuildDisplay()
+  }
+
+  function openHelp() {
+    root.openNodeId = ""
+    root.viewMode = "help"
+    root.filterText = ""
+    if (filterInput.text !== "") filterInput.text = ""
+    helpFlick.contentY = 0
     root.rebuildDisplay()
   }
 
@@ -244,11 +425,11 @@ Item {
     } else if (root.inCommandMode) {
       rows = ConsoleModel.filterCommands(root.filterText)
     } else if (root.viewMode === "help") {
-      rows = ConsoleModel.buildHelpRows(root.filterText)
+      rows = []
     } else if (root.viewMode === "history") {
       rows = ConsoleModel.buildHistoryRows(root.historyData, root.filterText, null, {
         watched: strings.t("console.watched")
-      })
+      }, root.playingURL)
     } else if (root.viewMode === "folder") {
       var folderNode = root.activeFolderNode
       if (!folderNode) {
@@ -259,7 +440,8 @@ Item {
           folderNode,
           root.queueData ? root.queueData.active_node_id : "",
           root.queueData ? root.queueData.active_track_id : "",
-          root.filterText
+          root.filterText,
+          { playing: strings.t("console.playing") }
         )
       }
     }
@@ -274,36 +456,59 @@ Item {
       })
     }
 
+    root.currentRows = rows
     displayModel.clear()
     for (var i = 0; i < rows.length; i++) {
       displayModel.append(rows[i])
     }
-    if (displayModel.count === 0) {
+
+    if (rows.length === 0) {
       root.selectedIndex = -1
-    } else if (root.selectedIndex < 0 || root.selectedIndex >= displayModel.count) {
-      root.selectedIndex = 0
+      return
     }
-    if (displayModel.count > 0 && root.selectedIndex >= 0) {
+
+    if (root.initialSelectionPending && root.viewMode === "queue" && !root.inInputMode) {
+      root.selectedIndex = ConsoleModel.findPlayingRowIndex(rows)
+      root.initialSelectionPending = false
+    } else if (root.selectedIndex < 0 || root.selectedIndex >= rows.length || rows[root.selectedIndex].rowKind === "section") {
+      root.selectedIndex = root.inCommandMode
+        ? ConsoleModel.firstSelectableIndex(rows)
+        : (root.viewMode === "queue" && !root.inInputMode ? ConsoleModel.findPlayingRowIndex(rows) : ConsoleModel.firstSelectableIndex(rows))
+    }
+
+    if (root.selectedIndex >= 0 && root.selectedIndex < displayModel.count) {
       resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
     }
   }
 
   function select(delta) {
-    if (displayModel.count === 0) return
+    if (root.viewMode === "help" && !root.inInputMode) {
+      var stepPx = Style.space(52) * delta
+      var maxY = Math.max(0, helpFlick.contentHeight - helpFlick.height)
+      helpFlick.contentY = Math.max(0, Math.min(maxY, helpFlick.contentY + stepPx))
+      return
+    }
+    if (root.currentRows.length === 0) return
     root.cursorActive = true
-    var next = root.selectedIndex + delta
-    if (next < 0) next = 0
-    if (next >= displayModel.count) next = displayModel.count - 1
-    root.selectedIndex = next
-    resultList.positionViewAtIndex(next, ListView.Contain)
+    var next = ConsoleModel.nextSelectableIndex(root.currentRows, root.selectedIndex, delta)
+    if (next >= 0) {
+      root.selectedIndex = next
+      resultList.positionViewAtIndex(next, ListView.Contain)
+    }
   }
 
-  function selectAbsolute(index) {
-    if (displayModel.count === 0) return
+  function selectAbsolute(isEnd) {
+    if (root.viewMode === "help" && !root.inInputMode) {
+      helpFlick.contentY = isEnd ? Math.max(0, helpFlick.contentHeight - helpFlick.height) : 0
+      return
+    }
+    if (root.currentRows.length === 0) return
     root.cursorActive = true
-    var next = Math.max(0, Math.min(displayModel.count - 1, index))
-    root.selectedIndex = next
-    resultList.positionViewAtIndex(next, ListView.Contain)
+    var next = isEnd ? ConsoleModel.lastSelectableIndex(root.currentRows) : ConsoleModel.firstSelectableIndex(root.currentRows)
+    if (next >= 0) {
+      root.selectedIndex = next
+      resultList.positionViewAtIndex(next, ListView.Contain)
+    }
   }
 
   function goBack() {
@@ -318,7 +523,7 @@ Item {
     if (root.viewMode === "folder" || root.viewMode === "history" || root.viewMode === "help") {
       root.openNodeId = ""
       root.viewMode = "queue"
-      root.selectedIndex = 0
+      root.initialSelectionPending = true
       root.rebuildDisplay()
       return
     }
@@ -328,36 +533,59 @@ Item {
   function enterFolder(nodeId) {
     root.openNodeId = String(nodeId || "")
     root.viewMode = "folder"
-    root.setFilter("")
+    root.filterText = ""
+    if (filterInput.text !== "") filterInput.text = ""
+    root.selectedIndex = -1
+    root.rebuildDisplay()
+  }
+
+  function openConfirmDialog(kind, title, msg, note, btnText, nodeId, age) {
+    root.confirmKind = kind
+    root.confirmTitle = title
+    root.confirmMessage = msg
+    root.confirmNote = note
+    root.confirmButtonText = btnText
+    root.confirmNodeId = nodeId || ""
+    root.confirmAge = age || ""
+    root.confirmSelectedIndex = 1 // Default focus on destructive Remove/Clear button
+    root.confirmOpenedAt = Date.now()
+    root.confirmOpen = true
   }
 
   function executeParsedCommand(parsed) {
     if (!parsed) return
     switch (parsed.cmd) {
       case "/help":
-        root.viewMode = "help"
-        root.setFilter("")
+        root.openHelp()
         return
       case "/queue":
         root.openNodeId = ""
         root.viewMode = "queue"
-        root.setFilter("")
+        root.initialSelectionPending = true
+        root.filterText = ""
+        if (filterInput.text !== "") filterInput.text = ""
+        root.rebuildDisplay()
         root.refreshState()
         return
       case "/history":
         root.openNodeId = ""
         root.viewMode = "history"
-        root.setFilter("")
+        root.filterText = ""
+        if (filterInput.text !== "") filterInput.text = ""
+        root.selectedIndex = -1
+        root.rebuildDisplay()
         root.refreshState()
         return
       case "/history clear":
-        root.confirmKind = "clear-history"
-        root.confirmAge = parsed.arg
-        root.confirmButtonText = strings.t("console.clearAction")
-        root.confirmMessage = parsed.arg
-          ? strings.t("console.confirmClearHistoryAge").arg(parsed.arg)
-          : strings.t("console.confirmClearHistory")
-        root.confirmOpen = true
+        root.openConfirmDialog(
+          "clear-history",
+          strings.t("console.confirmClearHistoryTitle"),
+          parsed.arg ? strings.t("console.confirmClearHistoryAge").arg(parsed.arg) : strings.t("console.confirmClearHistory"),
+          strings.t("console.confirmClearHistoryNote"),
+          strings.t("console.clearAction"),
+          "",
+          parsed.arg
+        )
         return
       case "/autoplay":
         var arg = parsed.arg.toLowerCase()
@@ -392,10 +620,15 @@ Item {
         else root.runAction(["omatube", "--queue"], false, "")
         return
       case "/clear":
-        root.confirmKind = "clear-queue"
-        root.confirmButtonText = strings.t("console.clearAction")
-        root.confirmMessage = strings.t("console.confirmClearQueue")
-        root.confirmOpen = true
+        root.openConfirmDialog(
+          "clear-queue",
+          strings.t("console.confirmClearQueueTitle"),
+          strings.t("console.confirmClearQueue"),
+          strings.t("console.confirmClearQueueNote"),
+          strings.t("console.clearAction"),
+          "",
+          ""
+        )
         return
       default:
         root.showStatus("Unknown command: " + parsed.cmd + " (try /help)")
@@ -421,7 +654,6 @@ Item {
 
     if (root.inCommandMode) {
       var parsed = ConsoleModel.parseSlashCommand(root.filterText)
-      // If user typed a partial command like "/mon" and there's a single/highlighted match, run that command.
       var row = (index >= 0 && index < displayModel.count) ? displayModel.get(index) : null
       var exact = false
       for (var i = 0; i < ConsoleModel.COMMANDS.length; i++) {
@@ -440,12 +672,8 @@ Item {
 
     if (index < 0 || index >= displayModel.count) return
     var item = displayModel.get(index)
-    if (!item) return
+    if (!item || item.rowKind === "section") return
 
-    if (item.rowKind === "help") {
-      if (item.completion) root.executeParsedCommand({ cmd: item.completion, arg: "", raw: item.completion })
-      return
-    }
     if (item.rowKind === "playlist") {
       if (playFolderDirect) {
         root.runAction(["omatube", "queue", "play", item.nodeId], true, "")
@@ -472,15 +700,19 @@ Item {
     if (root.mode !== "console" || root.inCommandMode) return
     if (index < 0 || index >= displayModel.count) return
     var item = displayModel.get(index)
-    if (!item) return
+    if (!item || item.rowKind === "section") return
 
     if (item.rowKind === "playlist") {
-      root.confirmKind = "delete-folder"
-      root.confirmNodeId = item.nodeId
-      root.confirmButtonText = strings.t("console.deleteAction")
       var countText = strings.tn("console.trackCount", item.itemCount).arg(Commons.I18n.formatNumber(item.itemCount))
-      root.confirmMessage = strings.t("console.confirmDeleteFolder").arg(item.label).arg(countText)
-      root.confirmOpen = true
+      root.openConfirmDialog(
+        "delete-folder",
+        strings.t("console.confirmFolderTitle"),
+        strings.t("console.confirmDeleteFolder").arg(item.label).arg(countText),
+        strings.t("console.confirmFolderNote"),
+        strings.t("console.deleteAction"),
+        item.nodeId,
+        ""
+      )
       return
     }
     if (item.rowKind === "video") {
@@ -533,13 +765,14 @@ Item {
             root.historyData = Array.isArray(parsed.history) ? parsed.history : []
             root.playerData = parsed.player || ({ running: false })
             root.configData = parsed.config || ({ autoplay: true })
+            root.liveElapsedOffset = 0
             root.stateReady = true
             root.rebuildDisplay()
           }
         } catch (e) {}
       }
     }
-    onExited: function(exitCode) {
+    onExited: function() {
       root.stateLoading = false
     }
   }
@@ -598,13 +831,32 @@ Item {
       Item {
         id: keyCatcher
         anchors.fill: parent
-        z: root.confirmOpen ? 20 : 0
+        z: root.confirmOpen ? 30 : 0
         focus: true
 
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
           if (root.confirmOpen) {
-            if (confirmDialog.handleKey(event)) event.accepted = true
+            if (event.key === Qt.Key_Escape) {
+              root.confirmOpen = false
+              Qt.callLater(function() { filterInput.forceActiveFocus() })
+              event.accepted = true
+            } else if (event.key === Qt.Key_Left || event.key === Qt.Key_Right || event.key === Qt.Key_Tab || event.key === Qt.Key_Backtab || event.text === "h" || event.text === "l") {
+              root.confirmSelectedIndex = root.confirmSelectedIndex === 0 ? 1 : 0
+              event.accepted = true
+            } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+              if (event.isAutoRepeat || (Date.now() - root.confirmOpenedAt) < 300) {
+                event.accepted = true
+                return
+              }
+              if (root.confirmSelectedIndex === 0) {
+                root.confirmOpen = false
+                Qt.callLater(function() { filterInput.forceActiveFocus() })
+              } else {
+                root.confirmDialogAccepted()
+              }
+              event.accepted = true
+            }
             return
           }
 
@@ -636,6 +888,15 @@ Item {
           if (event.key === Qt.Key_Escape) {
             root.goBack()
             event.accepted = true
+          } else if (root.filterText === "" && event.key === Qt.Key_Space && (root.viewMode === "queue" || root.viewMode === "folder")) {
+            root.runAction(["omatube", "player", "toggle-pause"], false, "")
+            event.accepted = true
+          } else if (root.filterText === "" && event.text === "?") {
+            root.openHelp()
+            event.accepted = true
+          } else if (root.filterText === "" && event.text === "/") {
+            root.setFilter("/")
+            event.accepted = true
           } else if (Util.editsFilter(event, root.filterText)) {
             root.setFilter(Util.editedFilter(event, root.filterText))
             event.accepted = true
@@ -645,16 +906,16 @@ Item {
           } else if (event.key === Qt.Key_Tab && root.inCommandMode) {
             root.autocompleteSelectedCommand()
             event.accepted = true
-          } else if (navKey === Qt.Key_Left && !root.inCommandMode) {
+          } else if (navKey === Qt.Key_Left && !root.inInputMode) {
             if (root.viewMode !== "queue") root.goBack()
             event.accepted = true
-          } else if (navKey === Qt.Key_Right && !root.inCommandMode) {
+          } else if (navKey === Qt.Key_Right && !root.inInputMode && root.viewMode === "queue") {
             if (root.selectedIndex >= 0 && root.selectedIndex < displayModel.count) {
               var sel = displayModel.get(root.selectedIndex)
               if (sel && sel.rowKind === "playlist") root.enterFolder(sel.nodeId)
             }
             event.accepted = true
-          } else if (event.key === Qt.Key_Delete) {
+          } else if (event.key === Qt.Key_Delete && !root.inCommandMode && root.viewMode !== "help") {
             root.removeIndex(root.selectedIndex)
             event.accepted = true
           } else if (event.key === Qt.Key_Up) {
@@ -670,38 +931,20 @@ Item {
             root.select(6)
             event.accepted = true
           } else if (event.key === Qt.Key_Home) {
-            root.selectAbsolute(0)
+            root.selectAbsolute(false)
             event.accepted = true
           } else if (event.key === Qt.Key_End) {
-            root.selectAbsolute(displayModel.count - 1)
+            root.selectAbsolute(true)
             event.accepted = true
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (event.isAutoRepeat) {
+              event.accepted = true
+              return
+            }
             var shiftHeld = (event.modifiers & Qt.ShiftModifier) !== 0
             root.activateIndex(root.selectedIndex, shiftHeld)
             event.accepted = true
           }
-        }
-
-        ConfirmDialog {
-          id: confirmDialog
-
-          anchors.fill: parent
-          opened: root.confirmOpen
-          z: 10
-          message: root.confirmMessage
-          confirmText: root.confirmButtonText
-          background: root.background
-          foreground: root.foreground
-          scrim: root.scrim
-          selectedBackground: root.selectedBackground
-          selectedText: root.selectedText
-          fontFamily: root.fontFamily
-          cornerRadius: root.cornerRadius
-          onCanceled: {
-            root.confirmOpen = false
-            Qt.callLater(function() { filterInput.forceActiveFocus() })
-          }
-          onConfirmed: root.confirmDialogAccepted()
         }
       }
 
@@ -713,155 +956,470 @@ Item {
         anchors.leftMargin: card.contentLeftInset
         spacing: root.contentSpacing
 
-        // Breadcrumb + live playback / autoplay header
+        // Fixed-height top area (player / header / search / command line)
         Item {
+          id: topArea
           width: parent.width
-          height: root.headerHeight
+          height: root.topAreaHeight
 
-          Row {
-            id: headerLeft
-            anchors.left: parent.left
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.spacing.sm
-
-            PanelActionButton {
-              id: backButton
-              visible: root.mode === "console" && root.viewMode !== "queue"
-              anchors.verticalCenter: parent.verticalCenter
-              iconText: Commons.I18n.rightToLeft ? "→" : "←"
-              tooltipText: strings.t("console.backTooltip")
-              foreground: Util.alpha(root.foreground, 0.7)
-              hoverColor: root.selectedText
-              fontFamily: root.fontFamily
-              fontSize: Style.font.title
-              onClicked: root.goBack()
-            }
-
-            Text {
-              textFormat: Text.PlainText
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.breadcrumbText
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.title
-              font.bold: true
-              width: Math.min(implicitWidth, root.cardWidth * 0.52)
-              elide: Text.ElideRight
-            }
-          }
-
-          Row {
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.spacing.sm
-            visible: root.mode === "console"
-
-            Text {
-              textFormat: Text.PlainText
-              visible: root.playerBadgeText.length > 0
-              anchors.verticalCenter: parent.verticalCenter
-              text: root.playerBadgeText
-              color: root.selectedText
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-              width: Math.min(implicitWidth, Style.space(260))
-              elide: Text.ElideRight
-            }
+          // 1. Player header (Queue, unfiltered)
+          Item {
+            anchors.fill: parent
+            z: root.inInputMode ? 0 : 1
+            visible: root.mode === "console" && root.viewMode === "queue" && !root.inInputMode
 
             BorderSurface {
+              id: playTile
+              width: Style.space(52)
+              height: Style.space(52)
+              anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
-              height: Style.space(24)
-              width: autoplayPillText.implicitWidth + Style.space(14)
               radius: root.cornerRadius
-              color: Util.alpha(root.foreground, 0.06)
-              borderSpec: Border.flat(Util.alpha(root.border, 0.35), Style.normalBorderWidth)
+              color: root.lighterFill
+              borderSpec: Border.flat(Util.alpha(root.border, 0.25), 1)
               padding: 0
 
               Text {
-                id: autoplayPillText
                 textFormat: Text.PlainText
                 anchors.centerIn: parent
-                text: (root.configData && root.configData.autoplay === false)
-                  ? strings.t("console.autoplayOff")
-                  : strings.t("console.autoplayOn")
-                color: Util.alpha(root.foreground, 0.85)
+                text: (root.playerData && root.playerData.running && !root.playerIsPaused) ? "⏸" : "▶"
+                color: root.accentColor
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                font.pixelSize: Style.font.heading
               }
 
               MouseArea {
                 anchors.fill: parent
                 cursorShape: Qt.PointingHandCursor
-                onClicked: root.runAction(["omatube", "config", "set", "autoplay", "toggle"], false, "")
+                onClicked: if (root.playerData && root.playerData.running) root.runAction(["omatube", "player", "toggle-pause"], false, "")
               }
             }
 
-            PanelActionButton {
+            Item {
+              anchors.left: playTile.right
+              anchors.leftMargin: Style.space(16)
+              anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
-              iconText: "󰋚"
-              tooltipText: strings.t("console.historyTooltip")
-              foreground: root.viewMode === "history" ? root.selectedText : Util.alpha(root.foreground, 0.6)
-              hoverColor: root.selectedText
-              fontFamily: root.fontFamily
-              fontSize: Style.font.title
-              onClicked: {
-                root.openNodeId = ""
-                root.viewMode = root.viewMode === "history" ? "queue" : "history"
-                root.setFilter("")
+              height: Style.space(58)
+
+              Column {
+                id: playerTextCol
+                anchors.left: parent.left
+                anchors.right: statusPillsCol.left
+                anchors.rightMargin: Style.space(16)
+                anchors.top: parent.top
+                spacing: Style.space(6)
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  text: root.playerTitle
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.heading
+                  elide: Text.ElideRight
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  width: parent.width
+                  visible: root.playerMetaLine.length > 0
+                  text: root.playerMetaLine
+                  color: root.mutedColor
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
+                  elide: Text.ElideRight
+                }
+              }
+
+              // Two stacked lowercase display-only status pills
+              Column {
+                id: statusPillsCol
+                anchors.right: parent.right
+                anchors.top: parent.top
+                spacing: Style.space(8)
+
+                Rectangle {
+                  anchors.right: parent.right
+                  width: Math.max(Style.space(68), autoplayBadgeText.implicitWidth + Style.space(18))
+                  height: Style.space(22)
+                  radius: height / 2
+                  color: root.lighterFill
+                  border.width: 1
+                  border.color: Util.alpha(root.border, 0.35)
+
+                  Text {
+                    id: autoplayBadgeText
+                    textFormat: Text.PlainText
+                    anchors.centerIn: parent
+                    text: root.autoplayPillText
+                    color: Util.alpha(root.foreground, 0.85)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+
+                Rectangle {
+                  anchors.right: parent.right
+                  width: Math.max(Style.space(68), audioBadgeText.implicitWidth + Style.space(18))
+                  height: Style.space(22)
+                  radius: height / 2
+                  color: root.lighterFill
+                  border.width: 1
+                  border.color: Util.alpha(root.border, 0.35)
+
+                  Text {
+                    id: audioBadgeText
+                    textFormat: Text.PlainText
+                    anchors.centerIn: parent
+                    text: root.audioPillText
+                    color: Util.alpha(root.foreground, 0.85)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                }
+              }
+
+              // Progress line spanning full width from title start to right edge under pills
+              Rectangle {
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                height: Style.space(3)
+                radius: height / 2
+                color: Util.alpha(root.foreground, 0.16)
+
+                Rectangle {
+                  width: parent.width * root.playerProgressRatio
+                  height: parent.height
+                  radius: height / 2
+                  color: root.accentColor
+                }
               }
             }
           }
-        }
 
-        // Search / command bar (hidden in 1-keypress playlist prompt mode)
-        BorderSurface {
-          id: searchBox
-          visible: root.mode === "console"
-          width: parent.width
-          height: root.searchHeight
-          radius: root.cornerRadius
-          color: Util.alpha(root.foreground, 0.05)
-          borderSpec: Border.flat(root.inCommandMode ? root.selectedText : Util.alpha(root.border, 0.32), Style.normalBorderWidth)
-          padding: Style.space(10)
-
-          FilterInput {
-            id: filterInput
+          // 2. Static headers (Folder / History / Help / Playlist prompt)
+          Row {
             anchors.left: parent.left
-            anchors.leftMargin: Style.space(10)
             anchors.right: parent.right
-            anchors.rightMargin: Style.space(10)
             anchors.verticalCenter: parent.verticalCenter
-            keyHandler: keyCatcher
-            readOnly: root.confirmOpen || root.mode !== "console"
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
-            onTextChanged: if (text !== root.filterText) root.setFilter(text)
+            z: root.inInputMode ? 0 : 1
+            spacing: Style.space(16)
+            visible: root.mode === "playlist-prompt" || (!root.inInputMode && root.viewMode !== "queue")
+
+            BorderSurface {
+              width: Style.space(48)
+              height: Style.space(48)
+              anchors.verticalCenter: parent.verticalCenter
+              radius: root.cornerRadius
+              color: root.lighterFill
+              borderSpec: Border.flat(Util.alpha(root.border, 0.25), 1)
+              padding: 0
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.centerIn: parent
+                text: {
+                  if (root.mode === "playlist-prompt") return "󰐑"
+                  if (root.viewMode === "history") return "󰋚"
+                  if (root.viewMode === "help") return "?"
+                  return "󰐑"
+                }
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.heading + 2
+              }
+
+              MouseArea {
+                anchors.fill: parent
+                cursorShape: Qt.PointingHandCursor
+                onClicked: if (root.mode === "console") root.goBack()
+              }
+            }
+
+            Row {
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(10)
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                text: {
+                  if (root.mode === "playlist-prompt") return strings.t("console.promptTitle")
+                  if (root.viewMode === "history") return strings.t("console.history")
+                  if (root.viewMode === "help") return strings.t("console.help")
+                  return root.activeFolderNode
+                    ? ConsoleModel.cleanText(root.activeFolderNode.title, strings.t("console.queue"))
+                    : strings.t("console.queue")
+                }
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.heading + 2
+                font.bold: true
+                elide: Text.ElideRight
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                visible: text.length > 0
+                text: {
+                  if (root.mode === "playlist-prompt") return ""
+                  if (root.viewMode === "history") return "· " + strings.tn("console.historyCount", root.historyVisibleCount).arg(Commons.I18n.formatNumber(root.historyVisibleCount))
+                  if (root.viewMode === "help") return "· " + strings.t("console.helpSubtitle")
+                  if (root.viewMode === "folder" && root.activeFolderNode) {
+                    var cnt = Array.isArray(root.activeFolderNode.items) ? root.activeFolderNode.items.length : 0
+                    return "· " + ConsoleModel.sourceLabel(root.activeFolderNode.source) + " · " + strings.tn("console.trackCount", cnt).arg(Commons.I18n.formatNumber(cnt))
+                  }
+                  return ""
+                }
+                color: root.mutedColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+            }
           }
 
-          Text {
-            textFormat: Text.PlainText
-            anchors.fill: filterInput
-            verticalAlignment: Text.AlignVCenter
-            visible: !root.filterText && !filterInput.preeditText
-            text: strings.t("console.searchPlaceholder")
-            color: root.foreground
-            opacity: 0.55
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.heading
-            elide: Text.ElideRight
+          // 3. Search / Command input bar (hidden until a letter or "/" is typed)
+          Rectangle {
+            id: inputBar
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            height: Style.space(48)
+            radius: root.cornerRadius
+            color: root.lighterFill
+            border.width: 1
+            border.color: Util.alpha(root.border, root.inCommandMode ? 0.65 : 0.45)
+            opacity: root.inInputMode ? 1 : 0
+            z: root.inInputMode ? 2 : -1
+
+            // Visual text + crisp caret + ghost completion suffix
+            Row {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(16)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: 0
+              visible: root.inInputMode && !filterInput.preeditText
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.filterText
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.heading + 2
+              }
+
+              Rectangle {
+                anchors.verticalCenter: parent.verticalCenter
+                width: 2
+                height: Style.font.heading + 6
+                color: root.accentColor
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                visible: root.ghostSuffix.length > 0
+                text: root.ghostSuffix
+                color: root.mutedColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.heading + 2
+              }
+            }
+
+            // Always mounted for focus + IME input capture (transparent unless preeditText is active)
+            FilterInput {
+              id: filterInput
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(16)
+              anchors.right: escHintText.left
+              anchors.rightMargin: Style.space(12)
+              anchors.verticalCenter: parent.verticalCenter
+              keyHandler: keyCatcher
+              activeFocusOnPress: root.inInputMode
+              selectByMouse: false
+              readOnly: root.confirmOpen || root.mode !== "console"
+              color: filterInput.preeditText ? root.foreground : "transparent"
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.heading + 2
+              onTextChanged: if (text !== root.filterText) root.setFilter(text)
+            }
+
+            Text {
+              id: escHintText
+              textFormat: Text.PlainText
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(16)
+              anchors.verticalCenter: parent.verticalCenter
+              visible: root.inInputMode
+              text: root.inCommandMode ? strings.t("console.escCancels") : strings.t("console.escClears")
+              color: root.mutedColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+          }
+
+          // Divider line under top area
+          Rectangle {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: 1
+            color: Util.alpha(root.border, 0.25)
           }
         }
 
-        // Main rows list
+        // Main content area (ListView OR Help screen)
         Item {
           width: parent.width
-          height: parent.height - root.headerHeight - (searchBox.visible ? root.searchHeight + root.contentSpacing : 0) - root.footerHeight - root.contentSpacing * 2
+          height: parent.height - root.topAreaHeight - root.footerHeight - root.contentSpacing * 2
           clip: true
 
+          // Help screen (centred single-column stack with keycaps)
+          Flickable {
+            id: helpFlick
+            anchors.fill: parent
+            visible: root.mode === "console" && root.viewMode === "help" && !root.inInputMode
+            contentWidth: width
+            contentHeight: helpCol.implicitHeight + Style.space(16)
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+
+            WheelHandler {
+              acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+              target: null
+              onWheel: function(event) { Util.wheelScroll(helpFlick, event, Style.space(60)) }
+            }
+
+            Column {
+              id: helpCol
+              width: Math.min(parent.width, Style.space(780))
+              anchors.horizontalCenter: parent.horizontalCenter
+              topPadding: Style.space(8)
+              spacing: Style.space(18)
+
+              Repeater {
+                model: ConsoleModel.HELP_SECTIONS
+
+                Column {
+                  required property var modelData
+                  width: helpCol.width
+                  spacing: Style.space(6)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    text: modelData.title
+                    color: root.mutedColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    height: 1
+                    color: Util.alpha(root.border, 0.2)
+                  }
+
+                  Column {
+                    width: parent.width
+                    spacing: Style.space(6)
+                    topPadding: Style.space(2)
+
+                    Repeater {
+                      model: modelData.rows
+
+                      Item {
+                        id: helpRowItem
+                        required property var modelData
+                        width: parent.width
+                        height: Math.max(Style.space(28), descText.implicitHeight + Style.space(4))
+
+                        Row {
+                          id: capsRow
+                          anchors.left: parent.left
+                          anchors.verticalCenter: parent.verticalCenter
+                          width: Style.space(210)
+                          spacing: Style.space(4)
+
+                          Repeater {
+                            model: helpRowItem.modelData.caps
+
+                            Row {
+                              required property int index
+                              required property string modelData
+                              anchors.verticalCenter: parent.verticalCenter
+                              spacing: Style.space(4)
+
+                              Text {
+                                textFormat: Text.PlainText
+                                visible: index > 0 && helpRowItem.modelData.sep.trim().length > 0
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: helpRowItem.modelData.sep.trim()
+                                color: root.mutedColor
+                                font.family: root.fontFamily
+                                font.pixelSize: Style.font.caption
+                              }
+
+                              Rectangle {
+                                anchors.verticalCenter: parent.verticalCenter
+                                width: capText.implicitWidth + Style.space(12)
+                                height: Style.space(22)
+                                radius: Style.space(4)
+                                color: root.lighterFill
+                                border.width: 1
+                                border.color: Util.alpha(root.border, 0.45)
+
+                                Text {
+                                  id: capText
+                                  textFormat: Text.PlainText
+                                  anchors.centerIn: parent
+                                  text: modelData
+                                  color: root.foreground
+                                  font.family: root.fontFamily
+                                  font.pixelSize: Style.font.caption
+                                }
+                              }
+                            }
+                          }
+                        }
+
+                        Text {
+                          id: descText
+                          textFormat: Text.PlainText
+                          anchors.left: capsRow.right
+                          anchors.leftMargin: Style.space(12)
+                          anchors.right: parent.right
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: modelData.desc
+                          color: Util.alpha(root.foreground, 0.9)
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                          wrapMode: Text.WordWrap
+                        }
+
+                        MouseArea {
+                          anchors.fill: parent
+                          visible: !!modelData.cmd
+                          cursorShape: Qt.PointingHandCursor
+                          onClicked: root.executeParsedCommand({ cmd: modelData.cmd, arg: "", raw: modelData.cmd })
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          // Queue / Folder / History / Search / Commands / Prompt ListView
           ListView {
             id: resultList
             anchors.fill: parent
+            visible: !(root.mode === "console" && root.viewMode === "help" && !root.inInputMode)
             model: displayModel
             clip: true
             spacing: Style.space(4)
@@ -873,114 +1431,142 @@ Item {
               onWheel: function(event) { Util.wheelScroll(resultList, event, root.rowHeight * 3) }
             }
 
-            delegate: Rectangle {
-              id: row
+            delegate: Item {
+              id: rowWrap
               required property int index
               required property string rowKind
               required property string glyph
               required property string label
               required property string subtext
+              required property string clockTime
               required property bool active
               required property string nodeId
               required property string trackId
 
-              readonly property bool hasCursor: root.cursorActive && index === root.selectedIndex
+              readonly property bool isSection: rowKind === "section"
+              readonly property bool hasCursor: !isSection && root.cursorActive && index === root.selectedIndex
+              readonly property bool hasGlyph: !isSection && glyph.length > 0
               readonly property bool deletable: rowKind === "video" || rowKind === "playlist" || rowKind === "track" || rowKind === "history"
 
               width: ListView.view.width
-              height: root.rowHeight
-              radius: root.cornerRadius
-              color: hasCursor ? root.selectedBackground : "transparent"
+              height: isSection ? Style.space(30) : root.rowHeight
 
-              HoverHandler { id: rowHover }
-
+              // Non-selectable History date heading
               Text {
-                id: glyphText
                 textFormat: Text.PlainText
+                visible: rowWrap.isSection
                 anchors.left: parent.left
                 anchors.leftMargin: Style.space(12)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(22)
-                horizontalAlignment: Text.AlignHCenter
-                text: row.glyph
-                color: row.active ? root.selectedText : (row.hasCursor ? root.selectedText : Util.alpha(root.foreground, 0.8))
+                anchors.bottom: parent.bottom
+                anchors.bottomMargin: Style.space(4)
+                text: rowWrap.label
+                color: root.mutedColor
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.title
+                font.pixelSize: Style.font.caption
+                font.bold: true
               }
 
-              Column {
-                anchors.left: glyphText.right
-                anchors.leftMargin: Style.space(10)
-                anchors.right: deleteBtn.visible ? deleteBtn.left : (chevronText.visible ? chevronText.left : parent.right)
-                anchors.rightMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(2)
+              // Interactive row background
+              Rectangle {
+                visible: !rowWrap.isSection
+                anchors.fill: parent
+                radius: root.cornerRadius
+                color: rowWrap.hasCursor ? root.selectedBackground : (rowHover.hovered ? root.lighterFill : "transparent")
+
+                HoverHandler { id: rowHover }
 
                 Text {
+                  id: glyphText
                   textFormat: Text.PlainText
-                  width: parent.width
-                  text: row.label
-                  color: row.hasCursor ? root.selectedText : root.foreground
+                  visible: rowWrap.hasGlyph
+                  anchors.left: parent.left
+                  anchors.leftMargin: Style.space(14)
+                  anchors.verticalCenter: parent.verticalCenter
+                  width: Style.space(22)
+                  horizontalAlignment: Text.AlignHCenter
+                  text: rowWrap.glyph
+                  color: rowWrap.hasCursor ? root.selectedText : (rowWrap.active ? root.accentColor : Util.alpha(root.mutedColor, 0.95))
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.title
-                  font.bold: row.active
-                  elide: Text.ElideRight
                 }
 
-                Text {
-                  textFormat: Text.PlainText
-                  width: parent.width
-                  visible: row.subtext.length > 0
-                  text: row.subtext
-                  color: row.hasCursor ? Util.alpha(root.selectedText, 0.82) : Util.alpha(root.foreground, 0.65)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  elide: Text.ElideRight
-                }
-              }
+                Column {
+                  anchors.left: rowWrap.hasGlyph ? glyphText.right : parent.left
+                  anchors.leftMargin: rowWrap.hasGlyph ? Style.space(12) : Style.space(16)
+                  anchors.right: rightMetaRow.left
+                  anchors.rightMargin: Style.space(12)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(2)
 
-              Text {
-                id: chevronText
-                textFormat: Text.PlainText
-                visible: row.rowKind === "playlist" && !(deleteBtn.visible)
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(12)
-                anchors.verticalCenter: parent.verticalCenter
-                text: Commons.I18n.rightToLeft ? "‹" : "›"
-                color: row.hasCursor ? root.selectedText : Util.alpha(root.foreground, 0.5)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.heading
-              }
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    text: rowWrap.label
+                    color: rowWrap.hasCursor ? root.selectedText : root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.heading
+                    font.bold: rowWrap.active
+                    elide: Text.ElideRight
+                  }
 
-              MouseArea {
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onEntered: {
-                  root.cursorActive = true
-                  root.selectedIndex = row.index
+                  Text {
+                    textFormat: Text.PlainText
+                    width: parent.width
+                    visible: rowWrap.subtext.length > 0
+                    text: rowWrap.subtext
+                    color: rowWrap.hasCursor ? Util.alpha(root.selectedText, 0.85) : root.mutedColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    elide: Text.ElideRight
+                  }
                 }
-                onClicked: function(mouse) {
-                  root.cursorActive = true
-                  root.selectedIndex = row.index
-                  var playDirect = (mouse.modifiers & Qt.ShiftModifier) !== 0
-                  root.activateIndex(row.index, playDirect)
-                }
-              }
 
-              PanelActionButton {
-                id: deleteBtn
-                visible: row.deletable && (row.hasCursor || rowHover.hovered) && !root.confirmOpen
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(8)
-                anchors.verticalCenter: parent.verticalCenter
-                iconText: "✕"
-                tooltipText: strings.t("console.removeTooltip")
-                foreground: Util.alpha(row.hasCursor ? root.selectedText : root.foreground, 0.65)
-                hoverColor: Commons.Color.urgent
-                fontFamily: root.fontFamily
-                fontSize: Style.font.body
-                onClicked: root.removeIndex(row.index)
+                Row {
+                  id: rightMetaRow
+                  anchors.right: parent.right
+                  anchors.rightMargin: Style.space(12)
+                  anchors.verticalCenter: parent.verticalCenter
+                  spacing: Style.space(10)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    visible: rowWrap.clockTime.length > 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: rowWrap.clockTime
+                    color: rowWrap.hasCursor ? Util.alpha(root.selectedText, 0.85) : root.mutedColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  PanelActionButton {
+                    visible: rowWrap.deletable && (rowWrap.hasCursor || rowHover.hovered) && !root.confirmOpen
+                    anchors.verticalCenter: parent.verticalCenter
+                    iconText: "✕"
+                    tooltipText: strings.t("console.removeTooltip")
+                    foreground: Util.alpha(rowWrap.hasCursor ? root.selectedText : root.foreground, 0.72)
+                    hoverColor: root.urgentColor
+                    fontFamily: root.fontFamily
+                    fontSize: Style.font.body
+                    onClicked: root.removeIndex(rowWrap.index)
+                  }
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  anchors.rightMargin: rowWrap.deletable ? Style.space(42) : 0
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: {
+                    root.cursorActive = true
+                    root.selectedIndex = rowWrap.index
+                  }
+                  onClicked: function(mouse) {
+                    root.cursorActive = true
+                    root.selectedIndex = rowWrap.index
+                    var playDirect = (mouse.modifiers & Qt.ShiftModifier) !== 0
+                    root.activateIndex(rowWrap.index, playDirect)
+                  }
+                }
               }
             }
           }
@@ -991,30 +1577,293 @@ Item {
             width: parent.width - Style.space(32)
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.WordWrap
-            visible: displayModel.count === 0
+            visible: !(root.mode === "console" && root.viewMode === "help" && !root.inInputMode) && displayModel.count === 0
             text: {
+              if (root.inCommandMode) return strings.t("console.emptyCommand").arg(root.filterText)
               if (root.stateLoading && !root.stateReady) return strings.t("console.loading")
+              if (root.inInputMode && !root.inCommandMode) return strings.t("console.emptySearch").arg(root.filterText)
               if (root.viewMode === "history") return strings.t("console.emptyHistory")
               if (root.viewMode === "folder") return strings.t("console.emptyFolder")
               return strings.t("console.emptyQueue")
             }
-            color: Util.alpha(root.foreground, 0.65)
+            color: root.mutedColor
             font.family: root.fontFamily
             font.pixelSize: Style.font.body
           }
         }
 
-        // Footer hints / status line
-        Text {
-          textFormat: Text.PlainText
+        // Centred footer key legend (or transient status notice)
+        Item {
           width: parent.width
           height: root.footerHeight
-          verticalAlignment: Text.AlignVCenter
-          text: root.footerText
-          color: root.statusNotice ? root.selectedText : Util.alpha(root.foreground, 0.6)
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          elide: Text.ElideRight
+
+          Text {
+            textFormat: Text.PlainText
+            anchors.centerIn: parent
+            visible: root.statusNotice.length > 0
+            text: root.statusNotice
+            color: root.accentColor
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            elide: Text.ElideRight
+          }
+
+          Column {
+            anchors.centerIn: parent
+            visible: root.statusNotice.length === 0
+            spacing: Style.space(3)
+
+            Repeater {
+              model: root.footerLines
+
+              Row {
+                required property var modelData
+                anchors.horizontalCenter: parent.horizontalCenter
+                spacing: Style.space(8)
+
+                Repeater {
+                  model: modelData
+
+                  Row {
+                    required property int index
+                    required property var modelData
+                    spacing: Style.space(5)
+
+                    Text {
+                      textFormat: Text.PlainText
+                      visible: index > 0
+                      text: "·"
+                      color: Util.alpha(root.mutedColor, 0.7)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: modelData.k
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+
+                    Text {
+                      textFormat: Text.PlainText
+                      text: modelData.d
+                      color: root.mutedColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Custom confirmation dialog overlay (07-confirm-remove-playlist.png)
+      Rectangle {
+        anchors.fill: parent
+        z: 25
+        visible: root.confirmOpen
+        radius: root.cornerRadius
+        color: Util.alpha(root.background, 0.72)
+
+        MouseArea {
+          anchors.fill: parent
+          onClicked: {
+            root.confirmOpen = false
+            Qt.callLater(function() { filterInput.forceActiveFocus() })
+          }
+        }
+
+        BorderSurface {
+          id: confirmCard
+          width: Math.min(parent.width - Style.space(48), Style.space(450))
+          height: confirmCol.implicitHeight + Style.space(44)
+          anchors.centerIn: parent
+          radius: root.cornerRadius + 2
+          color: root.background
+          borderSpec: Border.flat(Util.alpha(root.border, 0.7), 1)
+          padding: Style.space(22)
+
+          MouseArea { anchors.fill: parent; onClicked: {} }
+
+          Column {
+            id: confirmCol
+            anchors.fill: parent
+            anchors.topMargin: confirmCard.contentTopInset
+            anchors.rightMargin: confirmCard.contentRightInset
+            anchors.bottomMargin: confirmCard.contentBottomInset
+            anchors.leftMargin: confirmCard.contentLeftInset
+            spacing: Style.space(12)
+
+            Row {
+              width: parent.width
+              spacing: Style.space(8)
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                text: "⚠"
+                color: root.urgentColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.heading
+              }
+
+              Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.confirmTitle
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.heading
+                font.bold: true
+                elide: Text.ElideRight
+              }
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              text: root.confirmMessage
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body + 1
+              wrapMode: Text.WordWrap
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              width: parent.width
+              visible: root.confirmNote.length > 0
+              text: root.confirmNote
+              color: root.mutedColor
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption + 1
+              wrapMode: Text.WordWrap
+            }
+
+            Row {
+              anchors.right: parent.right
+              topPadding: Style.space(8)
+              spacing: Style.space(12)
+
+              // Cancel button (index 0)
+              Rectangle {
+                readonly property bool focused: root.confirmSelectedIndex === 0
+                width: cancelRow.implicitWidth + Style.space(32)
+                height: Style.space(38)
+                radius: root.cornerRadius
+                color: focused ? Util.alpha(root.foreground, 0.08) : "transparent"
+                border.width: focused ? 2 : 1
+                border.color: focused ? root.accentColor : Util.alpha(root.border, 0.45)
+
+                Row {
+                  id: cancelRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(8)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: strings.t("console.cancelAction")
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                  }
+
+                  Rectangle {
+                    visible: parent.parent.focused
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: cancelHintText.implicitWidth + Style.space(10)
+                    height: Style.space(19)
+                    radius: Style.space(4)
+                    color: root.lighterFill
+                    border.width: 1
+                    border.color: Util.alpha(root.border, 0.5)
+
+                    Text {
+                      id: cancelHintText
+                      textFormat: Text.PlainText
+                      anchors.centerIn: parent
+                      text: strings.t("console.enterHint")
+                      color: root.mutedColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption - 1
+                    }
+                  }
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: root.confirmSelectedIndex = 0
+                  onClicked: {
+                    root.confirmOpen = false
+                    Qt.callLater(function() { filterInput.forceActiveFocus() })
+                  }
+                }
+              }
+
+              // Destructive Remove/Clear button (index 1, default focus)
+              Rectangle {
+                readonly property bool focused: root.confirmSelectedIndex === 1
+                width: removeRow.implicitWidth + Style.space(32)
+                height: Style.space(38)
+                radius: root.cornerRadius
+                color: focused ? Util.alpha(root.urgentColor, 0.24) : Util.alpha(root.urgentColor, 0.12)
+                border.width: focused ? 2 : 1
+                border.color: focused ? root.accentColor : Util.alpha(root.urgentColor, 0.55)
+
+                Row {
+                  id: removeRow
+                  anchors.centerIn: parent
+                  spacing: Style.space(8)
+
+                  Text {
+                    textFormat: Text.PlainText
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "✕ " + root.confirmButtonText
+                    color: root.urgentColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.body
+                    font.bold: true
+                  }
+
+                  Rectangle {
+                    visible: parent.parent.focused
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: removeHintText.implicitWidth + Style.space(10)
+                    height: Style.space(19)
+                    radius: Style.space(4)
+                    color: root.lighterFill
+                    border.width: 1
+                    border.color: Util.alpha(root.border, 0.5)
+
+                    Text {
+                      id: removeHintText
+                      textFormat: Text.PlainText
+                      anchors.centerIn: parent
+                      text: strings.t("console.enterHint")
+                      color: root.mutedColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption - 1
+                    }
+                  }
+                }
+
+                MouseArea {
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onEntered: root.confirmSelectedIndex = 1
+                  onClicked: root.confirmDialogAccepted()
+                }
+              }
+            }
+          }
         }
       }
     }

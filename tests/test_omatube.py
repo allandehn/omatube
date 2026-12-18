@@ -2375,11 +2375,23 @@ class TestOmatube(unittest.TestCase):
 
         # Ensure every QML Text item explicitly enforces PlainText format (no untrusted AutoText HTML).
         qml_text = (PLUGIN_DIR / "Console.qml").read_text(encoding="utf-8")
+        en_json = json.loads((PLUGIN_DIR / "i18n" / "en.json").read_text(encoding="utf-8"))
         text_blocks = qml_text.split("Text {")[1:]
         self.assertGreaterEqual(len(text_blocks), 8)
         for blk in text_blocks:
             head = "\n".join(blk.splitlines()[:5])
             self.assertIn("textFormat: Text.PlainText", head, msg=f"Text block missing PlainText:\n{head}")
+
+        # Regression checks for console UI review fixes
+        self.assertIn("console.emptyCommand", en_json)
+        self.assertIn('strings.t("console.emptyCommand")', qml_text)
+        self.assertIn("activeFocusOnPress: root.inInputMode", qml_text)
+        self.assertIn("z: root.inInputMode ? 2 : -1", qml_text)
+        self.assertIn("event.isAutoRepeat", qml_text)
+        self.assertIn("confirmOpenedAt", qml_text)
+        help_block_start = qml_text.index('if (root.viewMode === "help") {')
+        help_block = qml_text[help_block_start:qml_text.index("]]", help_block_start) + 2]
+        self.assertNotIn("run command", help_block)
 
         if not shutil.which("node"):
             self.skipTest("node not installed")
@@ -2427,35 +2439,72 @@ assert.strictEqual(rows.length, 2);
 assert.strictEqual(rows[0].rowKind, "playlist");
 assert.strictEqual(rows[0].glyph, "▶");
 assert.strictEqual(rows[0].label, "Focus <img src=\"https://example.invalid/x\"> Mix");
-assert(rows[0].subtext.includes("2 tracks"));
+assert(rows[0].subtext.includes("Playing · Playlist · YT Music · 2 tracks"));
 assert(rows[0].subtext.includes("2/2"));
 assert.strictEqual(rows[1].glyph, "𝕏");
+assert(rows[1].subtext.startsWith("X · "));
+assert.strictEqual(ctx.findPlayingRowIndex(rows), 0);
+
+// Non-first active item is found by findPlayingRowIndex
+const qSecond = Object.assign({}, qState, { active_node_id: "v_2", active_track_id: "" });
+assert.strictEqual(ctx.findPlayingRowIndex(ctx.buildQueueRows(qSecond, "", null)), 1);
+
+// Status pills (lowercase)
+assert.strictEqual(ctx.resolveAutoplayPill({ autoplay: true }), "autoplay");
+assert.strictEqual(ctx.resolveAutoplayPill({ autoplay: false }), "single");
+assert.strictEqual(ctx.resolveAudioPill({ running: true, "audio-channels": "mono" }, { audio: "stereo" }), "mono");
+assert.strictEqual(ctx.resolveAudioPill({ running: true, "audio-channels": "auto-safe" }, { audio: "mono" }), "stereo");
+assert.strictEqual(ctx.resolveAudioPill({ running: false }, { audio: "mono" }), "mono");
+assert.strictEqual(ctx.resolveAudioPill({ running: false }, { audio: "default" }), "stereo");
 
 // Filter fuzzy match
 assert.strictEqual(ctx.buildQueueRows(qState, "x clip", null).length, 1);
 
 // Folder drilldown
-const folderRows = ctx.buildFolderRows(ctx.findNode(qState, "pl_1"), "pl_1", "t_2", "");
+const folderRows = ctx.buildFolderRows(ctx.findNode(qState, "pl_1"), "pl_1", "t_2", "", null);
 assert.strictEqual(folderRows.length, 2);
 assert.strictEqual(folderRows[1].active, true);
 assert.strictEqual(folderRows[1].glyph, "▶");
+assert(folderRows[1].subtext.startsWith("Playing · 2/2 · YT Music"));
 
-// History formatting
-const nowSec = 1700000100;
+// History date grouping, clock time, "in" wording, and excluding playing URL
+const nowDate = new Date(2026, 11, 18, 20, 0, 0);
+const nowSec = nowDate.getTime() / 1000;
+const yestSec = new Date(2026, 11, 17, 21, 52, 0).getTime() / 1000;
+const wedSec = new Date(2026, 11, 16, 14, 15, 0).getTime() / 1000;
 const histRows = ctx.buildHistoryRows([
-  { url: "https://www.youtube.com/watch?v=11111111111", title: "Old Clip", pos: 120, duration: 120, finished: true, played_at: nowSec - 600, source: "youtube" }
-], "", nowSec, null);
-assert.strictEqual(histRows.length, 1);
-assert(histRows[0].subtext.includes("Watched"));
-assert(histRows[0].subtext.includes("10m ago"));
+  { url: "https://www.youtube.com/watch?v=playingnow1", title: "Currently Playing", pos: 10, duration: 100, finished: false, played_at: nowSec - 60, source: "youtube" },
+  { url: "https://www.youtube.com/watch?v=11111111111", title: "Today Clip", pos: 2100, duration: 8160, finished: false, played_at: nowSec - 600, source: "youtube" },
+  { url: "https://www.youtube.com/watch?v=22222222222", title: "Yesterday Clip", pos: 6300, duration: 6300, finished: true, played_at: yestSec, source: "youtube" },
+  { url: "https://music.youtube.com/watch?v=33333333333", title: "Older Mix", pos: 34, duration: 0, finished: false, played_at: wedSec, source: "youtube_music" }
+], "", nowSec, null, "https://www.youtube.com/watch?v=playingnow1");
+assert.strictEqual(histRows.length, 6);
+assert.strictEqual(histRows[0].rowKind, "section");
+assert.strictEqual(histRows[0].label, "TODAY");
+assert.strictEqual(histRows[1].rowKind, "history");
+assert(histRows[1].subtext.includes("YouTube · 35m in"));
+assert(/^\d{2}:\d{2}$/.test(histRows[1].clockTime));
+assert.strictEqual(histRows[2].rowKind, "section");
+assert.strictEqual(histRows[2].label, "YESTERDAY");
+assert(histRows[3].subtext.includes("Watched · 1h 45m"));
+assert.strictEqual(histRows[4].rowKind, "section");
+assert.strictEqual(histRows[4].label, "Wed 2026-12-16");
+assert(histRows[5].subtext.includes("YT Music · 34s in"));
+assert.strictEqual(ctx.nextSelectableIndex(histRows, 1, 1), 3);
+assert.strictEqual(ctx.nextSelectableIndex(histRows, 3, -1), 1);
 
-// Slash command filtering & parsing
+// Slash command filtering (no icon!), ghost completion & parsing
 const cmdMatches = ctx.filterCommands("/his");
 assert(cmdMatches.some(c => c.label === "/history"));
 assert(cmdMatches.some(c => c.label === "/history clear"));
+assert(cmdMatches.every(c => c.glyph === ""));
+assert.strictEqual(ctx.filterCommands("/zzz").length, 0);
+assert.strictEqual(ctx.commandGhostSuffix("/his", "/history"), "tory");
+assert.strictEqual(ctx.commandGhostSuffix("/help", "/help"), "");
 const parsedClear = ctx.parseSlashCommand("/history clear 1w");
 assert.strictEqual(parsedClear.cmd, "/history clear");
 assert.strictEqual(parsedClear.arg, "1w");
+assert.strictEqual(ctx.HELP_SECTIONS.map(s => s.title).join(","), "PLAYBACK,NAVIGATION,COMMANDS");
 assert.strictEqual(ctx.buildPlaylistPromptRows(null).length, 2);
 assert.strictEqual(ctx.isSafePromptPath("/tmp/omatube-prompt-12345/selection", "selection"), true);
 assert.strictEqual(ctx.isSafePromptPath("/home/user/.bashrc", "selection"), false);
@@ -2571,6 +2620,7 @@ console.log("CONSOLE_MODEL_OK");
                     st = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=env, text=True))
                     self.assertTrue(st["player"]["running"])
                     self.assertTrue(st["player"]["pause"])
+                    self.assertEqual(st["player"]["audio-channels"], "mono")
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)

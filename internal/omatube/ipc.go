@@ -211,7 +211,7 @@ func QueryMpvStatus(sockPath string) map[string]any {
 		return out
 	}
 	out["socket"] = sockPath
-	props := []string{"path", "media-title", "time-pos", "duration", "pause"}
+	props := []string{"path", "media-title", "time-pos", "duration", "pause", "audio-channels"}
 	gotAny := false
 	for _, prop := range props {
 		resp, err := SendIPCCommand(sockPath, "get_property", prop)

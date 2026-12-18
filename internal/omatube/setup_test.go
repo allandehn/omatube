@@ -231,3 +231,38 @@ func TestPluginSymlinkAndRemoval(t *testing.T) {
 		t.Fatalf("real plugin directory contents altered: data=%q err=%v", data, err)
 	}
 }
+
+func TestMaybeSyncShellPluginRetriesUntilOK(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	countFile := filepath.Join(tmp, "enable-count")
+	logFile := filepath.Join(tmp, "calls.log")
+	stub := filepath.Join(binDir, "omarchy-shell")
+	script := "#!/bin/sh\n" +
+		"echo \"$*\" >> " + logFile + "\n" +
+		"if [ \"$1\" = \"shell\" ] && [ \"$2\" = \"enablePlugin\" ]; then\n" +
+		"  n=0\n" +
+		"  [ -f " + countFile + " ] && n=$(cat " + countFile + ")\n" +
+		"  n=$((n + 1))\n" +
+		"  echo \"$n\" > " + countFile + "\n" +
+		"  if [ \"$n\" -lt 3 ]; then echo unknown; else echo ok; fi\n" +
+		"fi\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	maybeSyncShellPlugin(true, false)
+
+	cntBytes, err := os.ReadFile(countFile)
+	if err != nil || strings.TrimSpace(string(cntBytes)) != "3" {
+		t.Fatalf("expected 3 enablePlugin attempts, got %q err=%v", strings.TrimSpace(string(cntBytes)), err)
+	}
+	logBytes, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(logBytes), "shell rescanPlugins") {
+		t.Fatalf("expected rescanPlugins before enablePlugin, got:\n%s", logBytes)
+	}
+}
