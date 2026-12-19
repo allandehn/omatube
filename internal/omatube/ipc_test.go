@@ -282,3 +282,118 @@ func TestHideAndShowMpvWindowWithHeadlessMpv(t *testing.T) {
 		t.Fatalf("expected vo-configured=true and vid enabled after ShowMpvWindow, got %+v", QueryMpvStatus(sock))
 	}
 }
+
+func TestShowMpvWindowReloadGuards(t *testing.T) {
+	cases := []struct {
+		name        string
+		optVid      any
+		curPath     string
+		wantReload  bool
+		wantStart   string
+	}{
+		{
+			name:       "already shown audio-only remote stream does not reload",
+			optVid:     "auto",
+			curPath:    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			wantReload: false,
+		},
+		{
+			name:       "hidden local audio file does not reload",
+			optVid:     false,
+			curPath:    "/tmp/podcast.mp3",
+			wantReload: false,
+		},
+		{
+			name:       "hidden remote audio-only stream reloads with vid=auto",
+			optVid:     false,
+			curPath:    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+			wantReload: true,
+			wantStart:  "42.5",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("HOME", tmp)
+			sock := filepath.Join(tmp, "mock.sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+
+			var loadfileCmd []any
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					sc := bufio.NewScanner(conn)
+					if sc.Scan() {
+						var req map[string]any
+						_ = json.Unmarshal(sc.Bytes(), &req)
+						var data any
+						if cmd, ok := req["command"].([]any); ok && len(cmd) >= 1 {
+							switch cmd[0] {
+							case "get_property":
+								if len(cmd) >= 2 {
+									switch cmd[1] {
+									case "options/vid":
+										data = tc.optVid
+									case "track-list":
+										data = []any{map[string]any{"type": "audio"}}
+									case "path":
+										data = tc.curPath
+									case "time-pos":
+										data = 42.5
+									case "pause":
+										data = false
+									}
+								}
+							case "loadfile":
+								loadfileCmd = cmd
+							}
+						}
+						b, _ := json.Marshal(map[string]any{"data": data, "error": "success", "request_id": req["request_id"]})
+						_, _ = conn.Write(append(b, '\n'))
+					}
+					_ = conn.Close()
+				}
+			}()
+
+			cfg := DefaultConfig()
+			cfg.Playback.UseCookies = false
+			reloaded, err := ShowMpvWindow(sock, cfg)
+			_ = ln.Close()
+			<-done
+
+			if err != nil {
+				t.Fatalf("ShowMpvWindow failed: %v", err)
+			}
+			if reloaded != tc.wantReload {
+				t.Fatalf("reloaded=%v, want %v", reloaded, tc.wantReload)
+			}
+			if tc.wantReload {
+				if loadfileCmd == nil || len(loadfileCmd) < 5 {
+					t.Fatalf("expected loadfile IPC command with options, got %+v", loadfileCmd)
+				}
+				opts, ok := loadfileCmd[4].(map[string]any)
+				if !ok {
+					t.Fatalf("expected loadfile options map, got %T", loadfileCmd[4])
+				}
+				if opts["vid"] != "auto" {
+					t.Fatalf("expected loadfile vid=auto, got %v", opts["vid"])
+				}
+				if opts["start"] != tc.wantStart {
+					t.Fatalf("expected loadfile start=%q, got %v", tc.wantStart, opts["start"])
+				}
+			} else if loadfileCmd != nil {
+				t.Fatalf("unexpected loadfile IPC command: %+v", loadfileCmd)
+			}
+		})
+	}
+}

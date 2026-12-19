@@ -234,15 +234,42 @@ func HasVideoTrack(sockPath string) bool {
 	return false
 }
 
+func isVidDisabled(val any) bool {
+	switch v := val.(type) {
+	case bool:
+		return !v
+	case string:
+		return strings.EqualFold(strings.TrimSpace(v), "no")
+	default:
+		return false
+	}
+}
+
+func isRemoteStreamURL(p string) bool {
+	lower := strings.ToLower(strings.TrimSpace(p))
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+}
+
 // ShowMpvWindow re-enables video output on a running mpv instance.
-// If the stream was fetched audio-only (no video track present), it reloads at the current position.
+// If the player was previously hidden (vid disabled) and a remote stream was fetched
+// audio-only (no video track present), it reloads at the current position.
 // It returns reloaded=true when a stream reload was triggered.
 func ShowMpvWindow(sockPath string, cfg Config) (bool, error) {
+	// Query options/vid before setting vid=auto because mpv reports get_property vid=false
+	// for any audio-only stream even when vid=auto, whereas options/vid reflects the
+	// actual disabled state (false/"no" vs "auto").
+	wasHidden := false
+	if optResp, err := SendIPCCommand(sockPath, "get_property", "options/vid"); err == nil {
+		wasHidden = isVidDisabled(optResp["data"])
+	} else if vidResp, err := SendIPCCommand(sockPath, "get_property", "vid"); err == nil {
+		wasHidden = isVidDisabled(vidResp["data"])
+	}
+
 	_, _ = SendIPCCommand(sockPath, "set_property", "force-window", "yes")
 	if _, err := SendIPCCommand(sockPath, "set_property", "vid", "auto"); err != nil {
 		return false, err
 	}
-	if HasVideoTrack(sockPath) {
+	if !wasHidden || HasVideoTrack(sockPath) {
 		return false, nil
 	}
 
@@ -252,7 +279,7 @@ func ShowMpvWindow(sockPath string, cfg Config) (bool, error) {
 	}
 	curPath, _ := pathResp["data"].(string)
 	curPath = strings.TrimSpace(curPath)
-	if curPath == "" {
+	if !isRemoteStreamURL(curPath) {
 		return false, nil
 	}
 
