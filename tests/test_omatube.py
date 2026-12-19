@@ -2382,16 +2382,27 @@ class TestOmatube(unittest.TestCase):
             head = "\n".join(blk.splitlines()[:5])
             self.assertIn("textFormat: Text.PlainText", head, msg=f"Text block missing PlainText:\n{head}")
 
-        # Regression checks for console UI review fixes
+        # Regression checks for console UI review fixes and v0.3.4 polish
         self.assertIn("console.emptyCommand", en_json)
+        self.assertIn("console.hiddenAudioOnly", en_json)
         self.assertIn('strings.t("console.emptyCommand")', qml_text)
         self.assertIn("activeFocusOnPress: root.inInputMode", qml_text)
         self.assertIn("z: root.inInputMode ? 2 : -1", qml_text)
         self.assertIn("event.isAutoRepeat", qml_text)
         self.assertIn("confirmOpenedAt", qml_text)
-        help_block_start = qml_text.index('if (root.viewMode === "help") {')
-        help_block = qml_text[help_block_start:qml_text.index("]]", help_block_start) + 2]
-        self.assertNotIn("run command", help_block)
+        footer_start = qml_text.index("readonly property var footerLines: {")
+        footer_block = qml_text[footer_start:qml_text.index("\n  }", footer_start) + 4]
+        self.assertIn('"space"', footer_block)
+        self.assertIn('"enter"', footer_block)
+        self.assertIn('"?"', footer_block)
+        self.assertNotIn("run command", footer_block)
+        self.assertIn("font.pixelSize: Style.font.body", qml_text)
+        self.assertIn('["omatube", "config", "set", "autoplay", "toggle"]', qml_text)
+        self.assertIn('["omatube", "config", "set", "audio", "toggle"]', qml_text)
+        self.assertIn('["omatube", "player", "hide"]', qml_text)
+        self.assertIn('["omatube", "player", "show"]', qml_text)
+        self.assertIn("showProgressBar", qml_text)
+        self.assertIn("effectiveProgress", qml_text)
 
         if not shutil.which("node"):
             self.skipTest("node not installed")
@@ -2430,20 +2441,36 @@ const qState = {
       source: "x",
       pos: 0,
       duration: 90
+    },
+    {
+      id: "v_3",
+      kind: "video",
+      url: "https://www.youtube.com/watch?v=44444444444",
+      title: "Partial Clip",
+      source: "youtube",
+      pos: 45,
+      duration: 180
     }
   ]
 };
 
 const rows = ctx.buildQueueRows(qState, "", null);
-assert.strictEqual(rows.length, 2);
+assert.strictEqual(rows.length, 3);
 assert.strictEqual(rows[0].rowKind, "playlist");
+assert.strictEqual(rows[0].progress, 0);
 assert.strictEqual(rows[0].glyph, "▶");
 assert.strictEqual(rows[0].label, "Focus <img src=\"https://example.invalid/x\"> Mix");
 assert(rows[0].subtext.includes("Playing · Playlist · YT Music · 2 tracks"));
 assert(rows[0].subtext.includes("2/2"));
 assert.strictEqual(rows[1].glyph, "𝕏");
+assert.strictEqual(rows[1].progress, 0);
 assert(rows[1].subtext.startsWith("X · "));
+assert(Math.abs(rows[2].progress - 0.25) < 1e-6);
 assert.strictEqual(ctx.findPlayingRowIndex(rows), 0);
+
+// Player meta line with hidden state
+assert(ctx.formatPlayerMeta("youtube", 60, 120, true).includes("Hidden"));
+assert(!ctx.formatPlayerMeta("youtube", 60, 120, false).includes("Hidden"));
 
 // Non-first active item is found by findPlayingRowIndex
 const qSecond = Object.assign({}, qState, { active_node_id: "v_2", active_track_id: "" });
@@ -2465,6 +2492,7 @@ const folderRows = ctx.buildFolderRows(ctx.findNode(qState, "pl_1"), "pl_1", "t_
 assert.strictEqual(folderRows.length, 2);
 assert.strictEqual(folderRows[1].active, true);
 assert.strictEqual(folderRows[1].glyph, "▶");
+assert(Math.abs(folderRows[1].progress - 0.25) < 1e-6);
 assert(folderRows[1].subtext.startsWith("Playing · 2/2 · YT Music"));
 
 // History date grouping, clock time, "in" wording, and excluding playing URL
@@ -2483,10 +2511,12 @@ assert.strictEqual(histRows[0].rowKind, "section");
 assert.strictEqual(histRows[0].label, "TODAY");
 assert.strictEqual(histRows[1].rowKind, "history");
 assert(histRows[1].subtext.includes("YouTube · 35m in"));
+assert(histRows[1].progress > 0 && histRows[1].progress < 1);
 assert(/^\d{2}:\d{2}$/.test(histRows[1].clockTime));
 assert.strictEqual(histRows[2].rowKind, "section");
 assert.strictEqual(histRows[2].label, "YESTERDAY");
 assert(histRows[3].subtext.includes("Watched · 1h 45m"));
+assert.strictEqual(histRows[3].progress, 1.0);
 assert.strictEqual(histRows[4].rowKind, "section");
 assert.strictEqual(histRows[4].label, "Wed 2026-12-16");
 assert(histRows[5].subtext.includes("YT Music · 34s in"));
@@ -2498,6 +2528,10 @@ const cmdMatches = ctx.filterCommands("/his");
 assert(cmdMatches.some(c => c.label === "/history"));
 assert(cmdMatches.some(c => c.label === "/history clear"));
 assert(cmdMatches.every(c => c.glyph === ""));
+assert(ctx.filterCommands("/hide").some(c => c.label === "/hide"));
+assert(ctx.filterCommands("/show").some(c => c.label === "/show"));
+assert(ctx.filterCommands("/audio").some(c => c.label === "/hide"));
+assert(ctx.filterCommands("/video").some(c => c.label === "/show"));
 assert.strictEqual(ctx.filterCommands("/zzz").length, 0);
 assert.strictEqual(ctx.commandGhostSuffix("/his", "/history"), "tory");
 assert.strictEqual(ctx.commandGhostSuffix("/help", "/help"), "");
@@ -2552,11 +2586,27 @@ console.log("CONSOLE_MODEL_OK");
             env["XDG_RUNTIME_DIR"] = tmp
             env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
 
-            # 1. config set autoplay off -> on -> toggle
+            # 1. config set autoplay off -> on -> toggle, audio mono/stereo/toggle, hide_player
             out_off = subprocess.check_output([str(OMATUBE_BIN), "config", "set", "autoplay", "off"], env=env, text=True)
             self.assertIn("autoplay = false", out_off)
             out_tog = subprocess.check_output([str(OMATUBE_BIN), "config", "set", "autoplay", "toggle"], env=env, text=True)
             self.assertIn("autoplay = true", out_tog)
+            out_audio_tog1 = subprocess.check_output([str(OMATUBE_BIN), "config", "set", "audio", "toggle"], env=env, text=True)
+            self.assertIn("audio = mono", out_audio_tog1)
+            out_audio_tog2 = subprocess.check_output([str(OMATUBE_BIN), "config", "set", "audio", "toggle"], env=env, text=True)
+            self.assertIn("audio = stereo", out_audio_tog2)
+            subprocess.run([str(OMATUBE_BIN), "player", "hide"], env=env, check=True, stdout=subprocess.DEVNULL)
+            st_hidden = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=env, text=True))
+            self.assertTrue(st_hidden["config"]["hide_player"])
+            dry_hidden = subprocess.check_output(
+                [str(OMATUBE_BIN), "--dry-run", "https://www.youtube.com/watch?v=UIcS6PxnDnQ"],
+                env=env, text=True,
+            )
+            self.assertIn("--force-window=no", dry_hidden)
+            self.assertIn("--vid=no", dry_hidden)
+            subprocess.run([str(OMATUBE_BIN), "player", "show"], env=env, check=True, stdout=subprocess.DEVNULL)
+            st_shown = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=env, text=True))
+            self.assertFalse(st_shown["config"]["hide_player"])
 
             # 2. console-state --json aggregates queue, history, player, config
             state_dir = tmp_path / ".local" / "state" / "mpv"
@@ -2621,6 +2671,27 @@ console.log("CONSOLE_MODEL_OK");
                     self.assertTrue(st["player"]["running"])
                     self.assertTrue(st["player"]["pause"])
                     self.assertEqual(st["player"]["audio-channels"], "mono")
+                    # Hide & show live headless mpv (disable Hyprland focus call)
+                    no_hypr_env = env.copy()
+                    no_hypr_env["HYPRLAND_INSTANCE_SIGNATURE"] = ""
+                    subprocess.run([str(OMATUBE_BIN), "player", "hide"], env=no_hypr_env, check=True, stdout=subprocess.DEVNULL)
+                    hid_ok = False
+                    for _ in range(30):
+                        st_h = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=no_hypr_env, text=True))
+                        if st_h["config"]["hide_player"] and st_h["player"].get("vid") is False and st_h["player"].get("vo-configured") is False:
+                            hid_ok = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(hid_ok)
+                    subprocess.run([str(OMATUBE_BIN), "player", "show"], env=no_hypr_env, check=True, stdout=subprocess.DEVNULL)
+                    shown_ok = False
+                    for _ in range(30):
+                        st_s = json.loads(subprocess.check_output([str(OMATUBE_BIN), "console-state", "--json"], env=no_hypr_env, text=True))
+                        if (not st_s["config"]["hide_player"]) and st_s["player"].get("vo-configured") is True and st_s["player"].get("vid") is not False:
+                            shown_ok = True
+                            break
+                        time.sleep(0.05)
+                    self.assertTrue(shown_ok)
                 finally:
                     proc.terminate()
                     proc.wait(timeout=5)

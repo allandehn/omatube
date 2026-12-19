@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -189,5 +190,95 @@ func TestTogglePauseAndSetAudioChannelsMpv(t *testing.T) {
 	}
 	if cmds[1][0] != "set_property" || cmds[1][1] != "audio-channels" || cmds[1][2] != "mono" {
 		t.Fatalf("unexpected audio IPC command: %+v", cmds)
+	}
+}
+
+func TestBuildMpvFileOptionsHidePlayerVid(t *testing.T) {
+	cfg := DefaultConfig()
+	target := QueueTarget{URL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}
+
+	cfg.Playback.HidePlayer = true
+	hiddenOpts := BuildMpvFileOptions(target, cfg, "", nil, nil)
+	if hiddenOpts["vid"] != "no" {
+		t.Fatalf("expected vid=no when HidePlayer=true, got %q", hiddenOpts["vid"])
+	}
+
+	cfg.Playback.HidePlayer = false
+	shownOpts := BuildMpvFileOptions(target, cfg, "", nil, nil)
+	if shownOpts["vid"] != "auto" {
+		t.Fatalf("expected vid=auto when HidePlayer=false, got %q", shownOpts["vid"])
+	}
+}
+
+func TestHideAndShowMpvWindowWithHeadlessMpv(t *testing.T) {
+	if _, err := exec.LookPath("mpv"); err != nil {
+		t.Skip("mpv not installed")
+	}
+	tmp := t.TempDir()
+	sock := filepath.Join(tmp, "mpv.sock")
+	cmd := exec.Command(
+		"mpv", "--no-config", "--vo=null", "--ao=null", "--no-terminal",
+		"--idle=yes", "--force-window=immediate",
+		"--wayland-app-id="+AppID,
+		"--input-ipc-server="+sock,
+		"av://lavfi:color=c=black:s=16x16:d=30",
+	)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start mpv: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	var ready bool
+	for i := 0; i < 60; i++ {
+		if resp, err := SendIPCCommand(sock, "get_property", "vo-configured"); err == nil {
+			if b, ok := resp["data"].(bool); ok && b {
+				ready = true
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatalf("headless mpv did not configure vo in time")
+	}
+
+	if err := HideMpvWindow(sock); err != nil {
+		t.Fatalf("HideMpvWindow failed: %v", err)
+	}
+	var hidOK bool
+	for i := 0; i < 30; i++ {
+		st := QueryMpvStatus(sock)
+		if st["vid"] == false && st["vo-configured"] == false {
+			hidOK = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !hidOK {
+		t.Fatalf("expected vid=false and vo-configured=false after HideMpvWindow, got %+v", QueryMpvStatus(sock))
+	}
+
+	cfg := DefaultConfig()
+	reloaded, err := ShowMpvWindow(sock, cfg)
+	if err != nil {
+		t.Fatalf("ShowMpvWindow failed: %v", err)
+	}
+	if reloaded {
+		t.Fatalf("expected no reload when video track is already present")
+	}
+	var shownOK bool
+	for i := 0; i < 30; i++ {
+		st := QueryMpvStatus(sock)
+		if st["vo-configured"] == true && st["vid"] != false {
+			shownOK = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !shownOK {
+		t.Fatalf("expected vo-configured=true and vid enabled after ShowMpvWindow, got %+v", QueryMpvStatus(sock))
 	}
 }

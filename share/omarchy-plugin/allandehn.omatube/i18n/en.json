@@ -39,6 +39,7 @@
   "console.paused": "Paused",
   "console.playing": "Playing",
   "console.nothingPlaying": "Nothing playing",
+  "console.hiddenAudioOnly": "Hidden (audio-only)",
   "console.expanding": "Expanding…",
   "console.watched": "Watched",
   "console.trackCount": {

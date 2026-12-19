@@ -22,7 +22,7 @@ Item {
   property var queueData: ({ version: 1, active_node_id: "", active_track_id: "", nodes: [] })
   property var historyData: []
   property var playerData: ({ running: false })
-  property var configData: ({ autoplay: true, single_instance: true, audio: "default" })
+  property var configData: ({ autoplay: true, single_instance: true, audio: "default", hide_player: false })
   property var currentRows: []
   property bool stateLoading: false
   property bool stateReady: false
@@ -66,7 +66,7 @@ Item {
   property int topAreaHeight: Style.space(86)
   property int footerHeight: Style.space(42)
   property int contentSpacing: Style.space(10)
-  property int rowHeight: Math.max(Style.space(58), Style.font.body + Style.font.caption + Style.space(26))
+  property int rowHeight: Math.max(Style.space(64), Style.font.heading + Style.font.body + Style.space(32))
   property int cardWidth: root.mode === "playlist-prompt"
     ? Math.min(Style.space(620), panel.width - Style.gapsOut * 2)
     : Math.min(Style.space(940), panel.width - Style.gapsOut * 2)
@@ -159,12 +159,20 @@ Item {
 
   readonly property double playerProgressRatio: root.playerDuration > 0 ? Math.max(0, Math.min(1, root.playerElapsed / root.playerDuration)) : 0
   readonly property bool playerIsPaused: root.playerData && root.playerData.running ? !!root.playerData.pause : true
+  readonly property bool playerIsHidden: {
+    if (root.playerData && root.playerData.running && root.playerData.vid !== undefined) {
+      return root.playerData.vid === false
+    }
+    return !!(root.configData && root.configData.hide_player)
+  }
   readonly property string autoplayPillText: ConsoleModel.resolveAutoplayPill(root.configData)
   readonly property string audioPillText: ConsoleModel.resolveAudioPill(root.playerData, root.configData)
 
   readonly property string playerMetaLine: {
-    if (!root.playingNode && !(root.playerData && root.playerData.running)) return ""
-    return ConsoleModel.formatPlayerMeta(root.playerSource, root.playerElapsed, root.playerDuration)
+    if (!root.playingNode && !(root.playerData && root.playerData.running)) {
+      return root.playerIsHidden ? strings.t("console.hiddenAudioOnly") : ""
+    }
+    return ConsoleModel.formatPlayerMeta(root.playerSource, root.playerElapsed, root.playerDuration, root.playerIsHidden)
   }
 
   readonly property string ghostSuffix: {
@@ -189,74 +197,16 @@ Item {
   readonly property var footerLines: {
     if (root.mode === "playlist-prompt") {
       return [[
-        { k: "1 / Enter", d: "whole playlist" },
+        { k: "1 / enter", d: "whole playlist" },
         { k: "2", d: "just this video" },
-        { k: "Esc", d: "cancel" }
+        { k: "esc", d: "cancel" }
       ]]
     }
-    if (root.inCommandMode) {
-      return [[
-        { k: "Enter", d: "run command" },
-        { k: "Tab", d: "complete" },
-        { k: "↑↓", d: "select" },
-        { k: "?", d: "types ?" },
-        { k: "Esc", d: "cancel" }
-      ]]
-    }
-    if (root.inSearchMode) {
-      return [[
-        { k: "Enter", d: "play/open" },
-        { k: "↑↓", d: "select" },
-        { k: "?", d: "types ?" },
-        { k: "Esc", d: "clear filter" }
-      ]]
-    }
-    if (root.viewMode === "help") {
-      return [[
-        { k: "↑↓", d: "scroll" },
-        { k: "/", d: "command" },
-        { k: "Esc", d: "back to Queue" }
-      ]]
-    }
-    if (root.viewMode === "history") {
-      return [
-        [
-          { k: "Enter", d: "play again" },
-          { k: "Del", d: "remove" },
-          { k: "/", d: "filter" },
-          { k: "?", d: "help" },
-          { k: "Esc", d: "back to Queue" }
-        ],
-        [
-          { k: "/queue", d: "queue" }
-        ]
-      ]
-    }
-    if (root.viewMode === "folder") {
-      return [
-        [
-          { k: "Space", d: "play/pause" },
-          { k: "Enter", d: "play track" },
-          { k: "Del", d: "remove" },
-          { k: "←", d: "queue" },
-          { k: "?", d: "help" },
-          { k: "Esc", d: "back to Queue" }
-        ]
-      ]
-    }
-    return [
-      [
-        { k: "Space", d: "play/pause" },
-        { k: "Enter", d: "resume selected" },
-        { k: "Del", d: "remove" },
-        { k: "/", d: "filter or command" },
-        { k: "?", d: "help" },
-        { k: "Esc", d: "close" }
-      ],
-      [
-        { k: "/history", d: "history" }
-      ]
-    ]
+    return [[
+      { k: "space", d: "play/pause" },
+      { k: "enter", d: "play/open" },
+      { k: "?", d: "help" }
+    ]]
   }
 
   ListModel { id: displayModel }
@@ -595,11 +545,21 @@ Item {
         return
       case "/mono":
         root.setFilter("")
-        root.runAction(["omatube", "player", "audio", "mono"], false, "Audio: mono")
+        root.runAction(["omatube", "config", "set", "audio", "mono"], false, "Audio: mono")
         return
       case "/stereo":
         root.setFilter("")
-        root.runAction(["omatube", "player", "audio", "stereo"], false, "Audio: stereo")
+        root.runAction(["omatube", "config", "set", "audio", "stereo"], false, "Audio: stereo")
+        return
+      case "/hide":
+      case "/audio":
+        root.setFilter("")
+        root.runAction(["omatube", "player", "hide"], false, "Player hidden (audio-only)")
+        return
+      case "/show":
+      case "/video":
+        root.setFilter("")
+        root.runAction(["omatube", "player", "show"], true, "")
         return
       case "/pause":
         root.setFilter("")
@@ -655,8 +615,8 @@ Item {
     if (root.inCommandMode) {
       var parsed = ConsoleModel.parseSlashCommand(root.filterText)
       var row = (index >= 0 && index < displayModel.count) ? displayModel.get(index) : null
-      var exact = false
-      for (var i = 0; i < ConsoleModel.COMMANDS.length; i++) {
+      var exact = !!(parsed && (parsed.cmd === "/audio" || parsed.cmd === "/video"))
+      for (var i = 0; !exact && i < ConsoleModel.COMMANDS.length; i++) {
         if (parsed && parsed.cmd === ConsoleModel.COMMANDS[i].cmd) {
           exact = true
           break
@@ -888,11 +848,12 @@ Item {
           if (event.key === Qt.Key_Escape) {
             root.goBack()
             event.accepted = true
-          } else if (root.filterText === "" && event.key === Qt.Key_Space && (root.viewMode === "queue" || root.viewMode === "folder")) {
+          } else if (root.filterText === "" && event.key === Qt.Key_Space) {
             root.runAction(["omatube", "player", "toggle-pause"], false, "")
             event.accepted = true
           } else if (root.filterText === "" && event.text === "?") {
-            root.openHelp()
+            if (root.viewMode === "help") root.goBack()
+            else root.openHelp()
             event.accepted = true
           } else if (root.filterText === "" && event.text === "/") {
             root.setFilter("/")
@@ -999,15 +960,15 @@ Item {
               anchors.left: playTile.right
               anchors.leftMargin: Style.space(16)
               anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              height: Style.space(58)
+              anchors.top: parent.top
+              anchors.bottom: parent.bottom
 
               Column {
                 id: playerTextCol
                 anchors.left: parent.left
                 anchors.right: statusPillsCol.left
                 anchors.rightMargin: Style.space(16)
-                anchors.top: parent.top
+                anchors.verticalCenter: statusPillsCol.verticalCenter
                 spacing: Style.space(6)
 
                 Text {
@@ -1032,30 +993,39 @@ Item {
                 }
               }
 
-              // Two stacked lowercase display-only status pills
+              // Two stacked lowercase clickable status pills
               Column {
                 id: statusPillsCol
                 anchors.right: parent.right
                 anchors.top: parent.top
-                spacing: Style.space(8)
+                anchors.topMargin: Style.space(2)
+                spacing: Style.space(6)
 
                 Rectangle {
                   anchors.right: parent.right
                   width: Math.max(Style.space(68), autoplayBadgeText.implicitWidth + Style.space(18))
                   height: Style.space(22)
                   radius: height / 2
-                  color: root.lighterFill
+                  color: autoplayPillMouse.containsMouse ? Util.alpha(root.foreground, 0.12) : root.lighterFill
                   border.width: 1
-                  border.color: Util.alpha(root.border, 0.35)
+                  border.color: autoplayPillMouse.containsMouse ? Util.alpha(root.accentColor, 0.65) : Util.alpha(root.border, 0.35)
 
                   Text {
                     id: autoplayBadgeText
                     textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: root.autoplayPillText
-                    color: Util.alpha(root.foreground, 0.85)
+                    color: autoplayPillMouse.containsMouse ? root.foreground : Util.alpha(root.foreground, 0.85)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
+                  }
+
+                  MouseArea {
+                    id: autoplayPillMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.runAction(["omatube", "config", "set", "autoplay", "toggle"], false, "")
                   }
                 }
 
@@ -1064,27 +1034,37 @@ Item {
                   width: Math.max(Style.space(68), audioBadgeText.implicitWidth + Style.space(18))
                   height: Style.space(22)
                   radius: height / 2
-                  color: root.lighterFill
+                  color: audioPillMouse.containsMouse ? Util.alpha(root.foreground, 0.12) : root.lighterFill
                   border.width: 1
-                  border.color: Util.alpha(root.border, 0.35)
+                  border.color: audioPillMouse.containsMouse ? Util.alpha(root.accentColor, 0.65) : Util.alpha(root.border, 0.35)
 
                   Text {
                     id: audioBadgeText
                     textFormat: Text.PlainText
                     anchors.centerIn: parent
                     text: root.audioPillText
-                    color: Util.alpha(root.foreground, 0.85)
+                    color: audioPillMouse.containsMouse ? root.foreground : Util.alpha(root.foreground, 0.85)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
+                  }
+
+                  MouseArea {
+                    id: audioPillMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.runAction(["omatube", "config", "set", "audio", "toggle"], false, "")
                   }
                 }
               }
 
               // Progress line spanning full width from title start to right edge under pills
               Rectangle {
+                id: playerProgressBar
                 anchors.left: parent.left
                 anchors.right: parent.right
                 anchors.bottom: parent.bottom
+                anchors.bottomMargin: Style.space(12)
                 height: Style.space(3)
                 radius: height / 2
                 color: Util.alpha(root.foreground, 0.16)
@@ -1442,11 +1422,19 @@ Item {
               required property bool active
               required property string nodeId
               required property string trackId
+              required property double progress
 
               readonly property bool isSection: rowKind === "section"
               readonly property bool hasCursor: !isSection && root.cursorActive && index === root.selectedIndex
               readonly property bool hasGlyph: !isSection && glyph.length > 0
               readonly property bool deletable: rowKind === "video" || rowKind === "playlist" || rowKind === "track" || rowKind === "history"
+              readonly property double effectiveProgress: {
+                if (rowKind === "playlist" || rowKind === "section" || rowKind === "command" || rowKind === "prompt") return 0
+                if (active && root.playerDuration > 0 && root.playerProgressRatio > 0) return root.playerProgressRatio
+                var p = Number(progress) || 0
+                return Math.max(0, Math.min(1, p))
+              }
+              readonly property bool showProgressBar: effectiveProgress > 0
 
               width: ListView.view.width
               height: isSection ? Style.space(30) : root.rowHeight
@@ -1518,6 +1506,28 @@ Item {
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
                     elide: Text.ElideRight
+                  }
+
+                  Item {
+                    visible: rowWrap.showProgressBar
+                    width: parent.width
+                    height: Style.space(8)
+
+                    Rectangle {
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.bottom: parent.bottom
+                      height: Style.space(3)
+                      radius: height / 2
+                      color: rowWrap.hasCursor ? Util.alpha(root.selectedText, 0.22) : Util.alpha(root.foreground, 0.14)
+
+                      Rectangle {
+                        width: parent.width * rowWrap.effectiveProgress
+                        height: parent.height
+                        radius: height / 2
+                        color: rowWrap.hasCursor ? root.selectedText : root.accentColor
+                      }
+                    }
                   }
                 }
 
@@ -1604,7 +1614,7 @@ Item {
             text: root.statusNotice
             color: root.accentColor
             font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
+            font.pixelSize: Style.font.body
             elide: Text.ElideRight
           }
 
@@ -1635,7 +1645,7 @@ Item {
                       text: "·"
                       color: Util.alpha(root.mutedColor, 0.7)
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: Style.font.body
                     }
 
                     Text {
@@ -1643,7 +1653,7 @@ Item {
                       text: modelData.k
                       color: root.foreground
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: Style.font.body
                     }
 
                     Text {
@@ -1651,7 +1661,7 @@ Item {
                       text: modelData.d
                       color: root.mutedColor
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.caption
+                      font.pixelSize: Style.font.body
                     }
                   }
                 }
