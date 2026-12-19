@@ -30,9 +30,10 @@ func PrintHelp() {
 			"  omatube console-state [--json]                     Dump queue, history, player, and config state\n" +
 			"  omatube queue <list|status|play|remove|clear [--dry-run]|next|prev> [ARGS]\n" +
 			"                                                     Inspect or control the active playback queue\n" +
-			"  omatube player <toggle-pause|audio <mono|stereo|default>>\n" +
+			"  omatube player <toggle-pause|hide|show|audio <mono|stereo|default>>\n" +
 			"                                                     Control the active mpv Scratchpad window\n" +
-			"  omatube config set autoplay <on|off|toggle>        Persist [playback] settings in config.toml\n" +
+			"  omatube config set <autoplay|audio|hide_player> <value>\n" +
+			"                                                     Persist [playback] settings in config.toml\n" +
 			"  omatube history <list [--json]|remove <URL>>       Inspect or remove watched history entries\n" +
 			"  omatube setup [--no-reload]                        Configure mpv, yt-dlp, Hyprland, and config.toml\n" +
 			"  omatube remove [--no-reload]                       Remove omatube user configuration\n" +
@@ -133,7 +134,11 @@ func buildMpvCommand(
 		"mpv",
 		"--wayland-app-id=" + AppID,
 		"--input-ipc-server=" + ipcSock,
-		"--force-window=immediate",
+	}
+	if playback.HidePlayer {
+		mpvCmd = append(mpvCmd, "--force-window=no", "--vid=no")
+	} else {
+		mpvCmd = append(mpvCmd, "--force-window=immediate")
 	}
 	if playback.SingleInstance {
 		mpvCmd = append(mpvCmd, "--idle=yes")
@@ -496,6 +501,7 @@ func cmdConsoleState() int {
 			"single_instance":  cfg.Playback.SingleInstance,
 			"playlist_prompt":  cfg.Playback.PlaylistPrompt,
 			"audio":            cfg.Playback.Audio,
+			"hide_player":      cfg.Playback.HidePlayer,
 			"history_limit":    cfg.Playback.HistoryLimit,
 			"history_max_size": cfg.Playback.HistoryMaxSize,
 		},
@@ -528,9 +534,43 @@ func cmdConsole(args []string) int {
 
 func cmdPlayer(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "omatube: usage: omatube player <toggle-pause|audio <mono|stereo|default>>")
+		fmt.Fprintln(os.Stderr, "omatube: usage: omatube player <toggle-pause|hide|show|audio <mono|stereo|default>>")
 		return 2
 	}
+	switch args[0] {
+	case "hide", "audio-only":
+		if err := SetPlaybackBool("hide_player", true); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: config update failed: %v\n", err)
+			return 1
+		}
+		if sock := FindActiveSocket(); sock != "" {
+			if err := HideMpvWindow(sock); err != nil {
+				fmt.Fprintf(os.Stderr, "omatube: hide player failed: %v\n", err)
+				return 1
+			}
+		}
+		fmt.Println("Player window hidden (audio-only).")
+		return 0
+	case "show", "video":
+		if err := SetPlaybackBool("hide_player", false); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: config update failed: %v\n", err)
+			return 1
+		}
+		sock := FindActiveSocket()
+		if sock == "" {
+			fmt.Println("Player window will be shown on next launch.")
+			return 0
+		}
+		cfg := LoadConfig()
+		if _, err := ShowMpvWindow(sock, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: show player failed: %v\n", err)
+			return 1
+		}
+		FocusOmatubeWindow(4 * time.Second)
+		fmt.Println("Player window shown.")
+		return 0
+	}
+
 	sock := FindActiveSocket()
 	if sock == "" {
 		fmt.Fprintln(os.Stderr, "omatube: no active omatube player window")
@@ -563,7 +603,7 @@ func cmdPlayer(args []string) int {
 
 func cmdConfig(args []string) int {
 	if len(args) < 3 || args[0] != "set" {
-		fmt.Fprintln(os.Stderr, "omatube: usage: omatube config set autoplay <on|off|toggle>")
+		fmt.Fprintln(os.Stderr, "omatube: usage: omatube config set <autoplay|audio|hide_player> <value>")
 		return 2
 	}
 	key := strings.ToLower(strings.TrimSpace(args[1]))
@@ -588,6 +628,83 @@ func cmdConfig(args []string) int {
 			return 1
 		}
 		fmt.Printf("autoplay = %t\n", next)
+		return 0
+	case "audio":
+		cfg := LoadConfig()
+		sock := FindActiveSocket()
+		var next string
+		switch rawVal {
+		case "mono", "stereo", "default":
+			next = rawVal
+		case "toggle":
+			curMono := strings.EqualFold(strings.TrimSpace(cfg.Playback.Audio), "mono")
+			if sock != "" {
+				if resp, err := SendIPCCommand(sock, "get_property", "audio-channels"); err == nil {
+					if ch, ok := resp["data"].(string); ok {
+						ch = strings.ToLower(strings.TrimSpace(ch))
+						if ch == "mono" {
+							curMono = true
+						} else if ch != "" {
+							curMono = false
+						}
+					}
+				}
+			}
+			if curMono {
+				next = "stereo"
+			} else {
+				next = "mono"
+			}
+		default:
+			fmt.Fprintf(os.Stderr, "omatube: invalid audio value %q (expected mono, stereo, default, or toggle)\n", args[2])
+			return 2
+		}
+		if err := SetPlaybackString("audio", next); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: config update failed: %v\n", err)
+			return 1
+		}
+		if sock != "" {
+			if err := SetAudioChannelsMpv(sock, next); err != nil {
+				fmt.Fprintf(os.Stderr, "omatube: %v\n", err)
+				return 1
+			}
+		}
+		fmt.Printf("audio = %s\n", next)
+		return 0
+	case "hide_player":
+		cfg := LoadConfig()
+		var next bool
+		switch rawVal {
+		case "on", "true", "1", "yes":
+			next = true
+		case "off", "false", "0", "no":
+			next = false
+		case "toggle":
+			next = !cfg.Playback.HidePlayer
+		default:
+			fmt.Fprintf(os.Stderr, "omatube: invalid hide_player value %q (expected on, off, or toggle)\n", args[2])
+			return 2
+		}
+		if err := SetPlaybackBool("hide_player", next); err != nil {
+			fmt.Fprintf(os.Stderr, "omatube: config update failed: %v\n", err)
+			return 1
+		}
+		if sock := FindActiveSocket(); sock != "" {
+			if next {
+				if err := HideMpvWindow(sock); err != nil {
+					fmt.Fprintf(os.Stderr, "omatube: hide player failed: %v\n", err)
+					return 1
+				}
+			} else {
+				cfg.Playback.HidePlayer = false
+				if _, err := ShowMpvWindow(sock, cfg); err != nil {
+					fmt.Fprintf(os.Stderr, "omatube: show player failed: %v\n", err)
+					return 1
+				}
+				FocusOmatubeWindow(4 * time.Second)
+			}
+		}
+		fmt.Printf("hide_player = %t\n", next)
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "omatube: unsupported config key %q\n", args[1])

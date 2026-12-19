@@ -26,6 +26,7 @@ type PlaybackConfig struct {
 	SingleInstance bool
 	PlaylistPrompt string
 	HistoryMaxSize string
+	HidePlayer     bool
 }
 
 // WindowConfig holds [window] settings from config.toml.
@@ -70,6 +71,7 @@ func DefaultConfig() Config {
 			SingleInstance: true,
 			PlaylistPrompt: "ask",
 			HistoryMaxSize: "10MB",
+			HidePlayer:     false,
 		},
 		Window: WindowConfig{
 			Workspace:       "special:scratchpad",
@@ -170,6 +172,7 @@ func LoadConfig() Config {
 		applyBool(sec, "single_instance", &cfg.Playback.SingleInstance)
 		applyStr(sec, "playlist_prompt", &cfg.Playback.PlaylistPrompt)
 		applyStr(sec, "history_max_size", &cfg.Playback.HistoryMaxSize)
+		applyBool(sec, "hide_player", &cfg.Playback.HidePlayer)
 	}
 	switch strings.ToLower(strings.TrimSpace(cfg.Playback.PlaylistPrompt)) {
 	case "ask", "playlist", "video":
@@ -461,6 +464,19 @@ func ParseAgeDuration(raw string) (time.Duration, error) {
 
 // SetPlaybackBool sets or updates a boolean key inside [playback] in config.toml, preserving comments.
 func SetPlaybackBool(key string, val bool) error {
+	valStr := "false"
+	if val {
+		valStr = "true"
+	}
+	return setPlaybackRawValue(key, valStr)
+}
+
+// SetPlaybackString sets or updates a string key inside [playback] in config.toml, preserving comments.
+func SetPlaybackString(key string, val string) error {
+	return setPlaybackRawValue(key, strconv.Quote(val))
+}
+
+func setPlaybackRawValue(key string, valStr string) error {
 	if key == "" {
 		return fmt.Errorf("empty config key")
 	}
@@ -481,11 +497,6 @@ func SetPlaybackBool(key string, val bool) error {
 		} else {
 			rawBytes = []byte("[playback]\n")
 		}
-	}
-
-	valStr := "false"
-	if val {
-		valStr = "true"
 	}
 
 	lines := strings.Split(string(rawBytes), "\n")

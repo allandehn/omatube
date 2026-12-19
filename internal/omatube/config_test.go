@@ -70,6 +70,7 @@ func TestLoadConfigNewFields(t *testing.T) {
 	content := `[playback]
 autoplay = false
 single_instance = false
+hide_player = true
 playlist_prompt = "playlist"
 history_max_size = "2MB"
 `
@@ -77,7 +78,7 @@ history_max_size = "2MB"
 		t.Fatal(err)
 	}
 	cfg := LoadConfig()
-	if cfg.Playback.Autoplay != false || cfg.Playback.SingleInstance != false {
+	if cfg.Playback.Autoplay != false || cfg.Playback.SingleInstance != false || cfg.Playback.HidePlayer != true {
 		t.Fatalf("unexpected bool defaults: %+v", cfg.Playback)
 	}
 	if cfg.Playback.PlaylistPrompt != "playlist" || cfg.Playback.HistoryMaxSize != "2MB" {
@@ -128,5 +129,40 @@ func TestSetPlaybackBoolPreservesComments(t *testing.T) {
 	cfg2 := LoadConfig()
 	if cfg2.Playback.Notifications != false || cfg2.Window.Width != 1600 {
 		t.Fatalf("unexpected parsed config after insert: %+v", cfg2)
+	}
+}
+
+func TestSetPlaybackStringPreservesComments(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	cfgDir := filepath.Join(tmp, ".config", "omatube")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orig := "# top comment\n[playback]\naudio = \"default\"  # audio mode\n\n[window]\nwidth = 1600\n"
+	cfgFile := ConfigPath()
+	if err := os.WriteFile(cfgFile, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SetPlaybackString("audio", "mono"); err != nil {
+		t.Fatalf("SetPlaybackString(mono) failed: %v", err)
+	}
+	gotText, _ := os.ReadFile(cfgFile)
+	s := string(gotText)
+	if !strings.Contains(s, "# top comment") || !strings.Contains(s, "# audio mode") || !strings.Contains(s, `audio = "mono"`) {
+		t.Fatalf("comments or value lost:\n%s", s)
+	}
+	cfg := LoadConfig()
+	if cfg.Playback.Audio != "mono" || cfg.Window.Width != 1600 {
+		t.Fatalf("unexpected parsed config after SetPlaybackString(mono): %+v", cfg)
+	}
+
+	if err := SetPlaybackString("audio", "stereo"); err != nil {
+		t.Fatalf("SetPlaybackString(stereo) failed: %v", err)
+	}
+	cfg2 := LoadConfig()
+	if cfg2.Playback.Audio != "stereo" {
+		t.Fatalf("expected audio=stereo, got %q", cfg2.Playback.Audio)
 	}
 }

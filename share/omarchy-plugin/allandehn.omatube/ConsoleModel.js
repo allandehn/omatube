@@ -6,6 +6,8 @@ var COMMANDS = [
   { cmd: "/autoplay", desc: "Toggle autoplay (or /autoplay on|off)" },
   { cmd: "/mono", desc: "Switch live player to mono" },
   { cmd: "/stereo", desc: "Switch live player to stereo" },
+  { cmd: "/hide", desc: "Hide player window (audio-only)" },
+  { cmd: "/show", desc: "Show and focus player window (video)" },
   { cmd: "/pause", desc: "Toggle pause on live player" },
   { cmd: "/next", desc: "Next track (/next [url])" },
   { cmd: "/prev", desc: "Previous track in queue" },
@@ -44,6 +46,8 @@ var HELP_SECTIONS = [
       { caps: ["/autoplay"], sep: "", desc: "Toggle autoplay (or /autoplay on|off)", cmd: "/autoplay" },
       { caps: ["/mono"], sep: "", desc: "Switch live player to mono", cmd: "/mono" },
       { caps: ["/stereo"], sep: "", desc: "Switch live player to stereo", cmd: "/stereo" },
+      { caps: ["/hide"], sep: "", desc: "Hide player window (audio-only)", cmd: "/hide" },
+      { caps: ["/show"], sep: "", desc: "Show and focus player window (video)", cmd: "/show" },
       { caps: ["/pause"], sep: "", desc: "Toggle pause on live player", cmd: "/pause" },
       { caps: ["/next"], sep: "", desc: "Next track (/next [url])", cmd: "/next" },
       { caps: ["/prev"], sep: "", desc: "Previous track in queue", cmd: "/prev" },
@@ -171,8 +175,19 @@ function formatProgressMeta(pos, dur, finished, watchedLabel, inStyle) {
   return "";
 }
 
-function formatPlayerMeta(source, pos, dur) {
+function computeProgressRatio(pos, dur, finished) {
+  if (finished) return 1.0;
+  var p = Number(pos) || 0;
+  var d = (dur !== undefined && dur !== null && Number(dur) > 0) ? Number(dur) : 0;
+  if (d > 0 && p > 0) {
+    return Math.max(0, Math.min(1, p / d));
+  }
+  return 0;
+}
+
+function formatPlayerMeta(source, pos, dur, isHidden) {
   var parts = [sourceLabel(source)];
+  if (isHidden) parts.push("Hidden");
   var p = Math.max(0, Number(pos) || 0);
   var d = (dur !== undefined && dur !== null && Number(dur) > 0) ? Number(dur) : 0;
   if (d > 0) {
@@ -246,7 +261,8 @@ function filterCommands(filterText) {
         trackId: "",
         url: "",
         itemCount: 0,
-        source: "command"
+        source: "command",
+        progress: 0
       });
     }
   }
@@ -328,7 +344,8 @@ function buildQueueRows(queueState, filterText, labels) {
       url: String(n.url || ""),
       itemCount: items.length,
       source: String(n.source || "other"),
-      completion: ""
+      completion: "",
+      progress: isPl ? 0 : computeProgressRatio(n.pos, n.duration, false)
     });
   }
   return out;
@@ -365,7 +382,8 @@ function buildFolderRows(node, activeNodeId, activeTrackId, filterText, labels) 
       url: String(tr.url || ""),
       itemCount: 0,
       source: String(tr.source || node.source || "youtube"),
-      completion: ""
+      completion: "",
+      progress: computeProgressRatio(tr.pos, tr.duration, false)
     });
   }
   return out;
@@ -413,7 +431,8 @@ function buildHistoryRows(historyList, filterText, nowSec, labels, playingURL) {
         url: "",
         itemCount: 0,
         source: "section",
-        completion: ""
+        completion: "",
+        progress: 0
       });
     }
 
@@ -429,7 +448,8 @@ function buildHistoryRows(historyList, filterText, nowSec, labels, playingURL) {
       url: String(e.url || ""),
       itemCount: 0,
       source: String(e.source || "youtube"),
-      completion: ""
+      completion: "",
+      progress: computeProgressRatio(e.pos, e.duration, !!e.finished)
     });
   }
   return out;
@@ -496,7 +516,8 @@ function buildPlaylistPromptRows(labels) {
       url: "",
       itemCount: 0,
       source: "playlist",
-      completion: ""
+      completion: "",
+      progress: 0
     },
     {
       rowKind: "prompt",
@@ -511,7 +532,8 @@ function buildPlaylistPromptRows(labels) {
       url: "",
       itemCount: 0,
       source: "youtube",
-      completion: ""
+      completion: "",
+      progress: 0
     }
   ];
 }

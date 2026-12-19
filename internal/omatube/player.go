@@ -247,6 +247,79 @@ func WindowIsRunning() bool {
 	return false
 }
 
+// FocusOmatubeWindow reveals (if on a special workspace) and focuses the active omatube Hyprland window.
+func FocusOmatubeWindow(waitTimeout time.Duration) bool {
+	if os.Getenv("HYPRLAND_INSTANCE_SIGNATURE") == "" {
+		return false
+	}
+	if _, err := exec.LookPath("hyprctl"); err != nil {
+		return false
+	}
+
+	deadline := time.Now().Add(waitTimeout)
+	var address, wsName string
+	for {
+		out, err := exec.Command("hyprctl", "clients", "-j").Output()
+		if err == nil && len(out) > 0 {
+			var clients []struct {
+				Class     string `json:"class"`
+				Address   string `json:"address"`
+				Workspace struct {
+					Name string `json:"name"`
+				} `json:"workspace"`
+			}
+			if json.Unmarshal(out, &clients) == nil {
+				for _, c := range clients {
+					if c.Class == AppID && c.Address != "" {
+						address = c.Address
+						wsName = c.Workspace.Name
+						break
+					}
+				}
+			}
+		}
+		if address != "" || !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if address == "" {
+		return false
+	}
+
+	// Let any closing Quickshell overlay finish releasing focus.
+	time.Sleep(50 * time.Millisecond)
+
+	if strings.HasPrefix(wsName, "special:") {
+		specialName := strings.TrimPrefix(wsName, "special:")
+		alreadyVisible := false
+		if monOut, err := exec.Command("hyprctl", "monitors", "-j").Output(); err == nil && len(monOut) > 0 {
+			var monitors []struct {
+				Focused          bool `json:"focused"`
+				SpecialWorkspace struct {
+					Name string `json:"name"`
+				} `json:"specialWorkspace"`
+			}
+			if json.Unmarshal(monOut, &monitors) == nil {
+				for _, m := range monitors {
+					if m.Focused && m.SpecialWorkspace.Name == wsName {
+						alreadyVisible = true
+						break
+					}
+				}
+			}
+		}
+		if !alreadyVisible && specialName != "" {
+			_ = exec.Command("hyprctl", "dispatch", "togglespecialworkspace", specialName).Run()
+		}
+	}
+
+	if err := exec.Command("hyprctl", "dispatch", "focuswindow", "address:"+address).Run(); err != nil {
+		return false
+	}
+	return true
+}
+
 // MapDesktopToBrowser maps a desktop file ID (e.g. "google-chrome.desktop") to a yt-dlp browser name.
 func MapDesktopToBrowser(desktopID string) string {
 	name := strings.ToLower(strings.TrimSpace(desktopID))

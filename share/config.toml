@@ -21,6 +21,7 @@ single_instance = true    # reuse one Scratchpad mpv window via IPC (false spawn
 playlist_prompt = "ask"   # when a video URL also has ?list=...: "ask", "playlist", or "video"
 history_limit = 50        # max recent YouTube/X videos stored in ~/.local/state/mpv/omatube-history.json (0 to disable)
 history_max_size = "10MB" # max size of ~/.local/state/mpv/omatube-history.json ("B", "KB", "MB", "GB", or "0" for no byte cap)
+hide_player = false       # hide the mpv window for audio-only playback (toggle with /hide and /show)
 
 [window]
 workspace = "special:scratchpad"  # target workspace ("special:scratchpad", "current", "2", ...)

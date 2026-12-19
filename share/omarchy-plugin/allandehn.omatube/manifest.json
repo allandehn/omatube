@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "allandehn.omatube",
   "name": "Omatube Console",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "author": "allandehn",
   "description": "Keyboard-driven media queue, playlist, and history console for omatube",
   "kinds": [
